@@ -72,7 +72,14 @@ add_library(csdr++ SHARED
     navtex.cpp
     snr.cpp
     fmstereo.cpp
+    $<$<BOOL:${CSDR_ENABLE_OPENCL}>:opencl/opencl_engine.cpp>
 )
+
+if (CSDR_ENABLE_OPENCL)
+    target_include_directories(csdr++ PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${OpenCL_INCLUDE_DIR}")
+    target_link_libraries(csdr++ ${CMAKE_DL_LIBS})
+    target_compile_definitions(csdr++ PRIVATE "-DCSDR_OPENCL")
+endif()
 
 set_target_properties(csdr++ PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION "${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}")
 file(GLOB LIBCSDR_HEADERS "${PROJECT_SOURCE_DIR}/include/*.hpp")

@@ -33,6 +33,9 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "fir_internal.hpp"
 #include "complex.hpp"
 #include "fmv.h"
+#ifdef CSDR_OPENCL
+#include "opencl/opencl_engine.hpp"
+#endif
 
 #include <cmath>
 #include <cstring>
@@ -61,10 +64,19 @@ void registerFirInstance(const FirFilter<T, U>* self, const U* taps, size_t leng
     if (!taps || length == 0) return;
     if (std::is_same<T, complex<float>>::value && std::is_same<U, float>::value) {
         FirInternal::registerFilter(self, taps, length, FirInternal::TapKind::REAL_COMPLEX);
+#ifdef CSDR_OPENCL
+        OclAccel::registerFirTaps(self, taps, length, OclAccel::OclTapKind::REAL_COMPLEX);
+#endif
     } else if (std::is_same<T, complex<float>>::value && std::is_same<U, complex<float>>::value) {
         FirInternal::registerFilter(self, taps, length, FirInternal::TapKind::COMPLEX_COMPLEX);
+#ifdef CSDR_OPENCL
+        OclAccel::registerFirTaps(self, taps, length, OclAccel::OclTapKind::COMPLEX_COMPLEX);
+#endif
     } else if (std::is_same<T, float>::value && std::is_same<U, float>::value) {
         FirInternal::registerFilter(self, taps, length, FirInternal::TapKind::REAL_FLOAT);
+#ifdef CSDR_OPENCL
+        OclAccel::registerFirTaps(self, taps, length, OclAccel::OclTapKind::REAL_FLOAT);
+#endif
     }
 }
 
@@ -309,6 +321,9 @@ FirFilter<T, U>::FirFilter(U* taps, size_t length): FirFilter(length) {
 template <typename T, typename U>
 FirFilter<T, U>::~FirFilter() {
     FirInternal::unregisterFilter(this);
+#ifdef CSDR_OPENCL
+    OclAccel::unregisterFirTaps(this);
+#endif
     free(taps);
 }
 

@@ -19,6 +19,10 @@ along with libcsdr.  If not, see <https://www.gnu.org/licenses/>.
 
 #include "ringbuffer.hpp"
 #include "complex.hpp"
+#ifdef CSDR_OPENCL
+#include "opencl/opencl_engine.hpp"
+#include <type_traits>
+#endif
 
 #include <sys/mman.h>
 
@@ -30,6 +34,12 @@ Ringbuffer<T>::Ringbuffer(size_t size) {
     if (data == nullptr) {
         throw BufferError("unable to allocate ringbuffer memory");
     }
+#ifdef CSDR_OPENCL
+    if (std::is_same<T, complex<float>>::value) {
+        OclAccel::registerRingbuffer(reinterpret_cast<Ringbuffer<complex<float>>*>(this),
+                                     reinterpret_cast<complex<float>*>(data), this->size, &this->write_pos);
+    }
+#endif
 }
 
 template <typename T>
@@ -41,6 +51,14 @@ T* Ringbuffer<T>::allocate_mirrored(size_t size) {
 	static const unsigned int PAGE_SIZE = ::sysconf(_SC_PAGESIZE);
 #endif
 
+#ifdef CSDR_OPENCL
+    if (std::is_same<T, complex<float>>::value && OclAccel::isAvailable()) {
+        if (size >= 65536 && size < 1048576) size = 1048576;
+        size_t pow2 = 512;
+        while (pow2 < size) pow2 <<= 1;
+        size = pow2;
+    }
+#endif
     size_t bytes = ((sizeof(T) * size + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
     if (bytes % sizeof(T)) {
         throw BufferError("unable to align buffer with page size");
@@ -80,6 +98,11 @@ T* Ringbuffer<T>::allocate_mirrored(size_t size) {
 
 template <typename T>
 Ringbuffer<T>::~Ringbuffer() {
+#ifdef CSDR_OPENCL
+    if (std::is_same<T, complex<float>>::value) {
+        OclAccel::unregisterRingbuffer(reinterpret_cast<Ringbuffer<complex<float>>*>(this));
+    }
+#endif
     for (RingbufferReader<T>* reader : readers) {
         reader->onBufferDelete();
     }
@@ -105,6 +128,11 @@ T* Ringbuffer<T>::getPointer(size_t pos) {
 
 template <typename T>
 T* Ringbuffer<T>::getWritePointer() {
+#ifdef CSDR_OPENCL
+    if (std::is_same<T, complex<float>>::value) {
+        OclAccel::onRingbufferCpuWrite(reinterpret_cast<Ringbuffer<complex<float>>*>(this));
+    }
+#endif
     return getPointer(write_pos);
 }
 
@@ -115,6 +143,11 @@ void Ringbuffer<T>::advance(size_t& what, size_t how_much) {
 
 template <typename T>
 void Ringbuffer<T>::advance(size_t how_much) {
+#ifdef CSDR_OPENCL
+    if (std::is_same<T, complex<float>>::value && !OclAccel::isCurrentThreadOclAdvance()) {
+        OclAccel::onRingbufferCpuAdvance(reinterpret_cast<Ringbuffer<complex<float>>*>(this), how_much);
+    }
+#endif
     advance(write_pos, how_much);
     unblock();
 }
@@ -169,10 +202,21 @@ RingbufferReader<T>::RingbufferReader(Ringbuffer<T>* buffer):
     read_pos(buffer->getWritePos())
 {
     buffer->addReader(this);
+#ifdef CSDR_OPENCL
+    if (std::is_same<T, complex<float>>::value) {
+        OclAccel::registerRingbufferReader(reinterpret_cast<RingbufferReader<complex<float>>*>(this),
+                                           reinterpret_cast<Ringbuffer<complex<float>>*>(buffer), &this->read_pos);
+    }
+#endif
 }
 
 template<typename T>
 RingbufferReader<T>::~RingbufferReader() {
+#ifdef CSDR_OPENCL
+    if (std::is_same<T, complex<float>>::value) {
+        OclAccel::unregisterRingbufferReader(reinterpret_cast<RingbufferReader<complex<float>>*>(this));
+    }
+#endif
     if (buffer != nullptr) {
         buffer->removeReader(this);
     }
@@ -191,6 +235,11 @@ T* RingbufferReader<T>::getReadPointer() {
     if (buffer == nullptr) {
         throw BufferError("Buffer no longer available");
     }
+#ifdef CSDR_OPENCL
+    if (std::is_same<T, complex<float>>::value) {
+        OclAccel::onRingbufferCpuRead(reinterpret_cast<Ringbuffer<complex<float>>*>(buffer));
+    }
+#endif
     return buffer->getPointer(read_pos);
 }
 

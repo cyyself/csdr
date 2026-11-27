@@ -31,6 +31,9 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "shift.hpp"
 #include "fmv.h"
+#ifdef CSDR_OPENCL
+#include "opencl/opencl_engine.hpp"
+#endif
 
 #include <cmath>
 
@@ -43,11 +46,17 @@ void Shift::setRate(float rate) {
 }
 
 ShiftAddfast::ShiftAddfast(float rate): Shift(rate) {
+#ifdef CSDR_OPENCL
+    OclAccel::registerShiftAddfast(this, rate, &starting_phase);
+#endif
     ShiftAddfast::setRate(rate);
 }
 
 void ShiftAddfast::setRate(float rate) {
     Shift::setRate(rate);
+#ifdef CSDR_OPENCL
+    OclAccel::updateShiftAddfastRate(this, rate);
+#endif
     phase_increment = 2.0f * rate * M_PI;
     for (int i = 0; i < 4; i++) {
         dsin[i] = sin(phase_increment * (i + 1));
@@ -93,15 +102,26 @@ void ShiftAddfast::process_fmv(complex<float>* input, complex<float>* output, si
 }
 
 ShiftMath::ShiftMath(float rate): Shift(rate) {
+#ifdef CSDR_OPENCL
+    OclAccel::registerShiftMath(this, rate, &phase);
+#endif
     ShiftMath::setRate(rate);
 }
 
 void ShiftMath::setRate(float rate) {
     Shift::setRate(rate);
+#ifdef CSDR_OPENCL
+    OclAccel::updateShiftMathRate(this, rate);
+#endif
     phase_increment = 2.0f * rate * M_PI;
 }
 
 void ShiftMath::process(complex<float> *input, complex<float> *output, size_t size) {
+#ifdef CSDR_OPENCL
+    if (OclAccel::shiftMathRawProcess(this, input, output, size)) {
+        return;
+    }
+#endif
     process_fmv(input, output, size);
 }
 

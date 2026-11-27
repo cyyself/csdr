@@ -20,6 +20,9 @@ along with libcsdr.  If not, see <https://www.gnu.org/licenses/>.
 #include "converter.hpp"
 #include "complex.hpp"
 #include "fmv.h"
+#ifdef CSDR_OPENCL
+#include "opencl/opencl_engine.hpp"
+#endif
 
 #include <climits>
 
@@ -79,20 +82,40 @@ template <> void Converter<float, unsigned char>::process(float *input, unsigned
 
 template <>
 void Converter<complex<float>, complex<short>>::process(complex<float> *input, complex<short> *output, size_t length) {
+#ifdef CSDR_OPENCL
+    if (OclAccel::converterRawProcess(this, OclAccel::OclConvertMode::CF32_TO_CS16, input, output, length)) {
+        return;
+    }
+#endif
     convF32ToS16(reinterpret_cast<const float*>(input), reinterpret_cast<short*>(output), length * 2);
 }
 
 template <>
 void Converter<complex<short>, complex<float>>::process(complex<short> *input, complex<float>* output, size_t length) {
+#ifdef CSDR_OPENCL
+    if (OclAccel::converterRawProcess(this, OclAccel::OclConvertMode::CS16_TO_CF32, input, output, length)) {
+        return;
+    }
+#endif
     convS16ToF32(reinterpret_cast<const short*>(input), reinterpret_cast<float*>(output), length * 2);
 }
 
 template<>
 void Converter<complex<float>, complex<unsigned char>>::process(complex<float> *input, complex<unsigned char> *output, size_t length) {
+#ifdef CSDR_OPENCL
+    if (OclAccel::converterRawProcess(this, OclAccel::OclConvertMode::CF32_TO_CU8, input, output, length)) {
+        return;
+    }
+#endif
     convF32ToU8(reinterpret_cast<const float*>(input), reinterpret_cast<unsigned char*>(output), length * 2);
 }
 
 template <>
 void Converter<complex<unsigned char>, complex<float>>::process(complex<unsigned char> *input, complex<float> *output, size_t length) {
+#ifdef CSDR_OPENCL
+    if (OclAccel::converterRawProcess(this, OclAccel::OclConvertMode::CU8_TO_CF32, input, output, length)) {
+        return;
+    }
+#endif
     convU8ToF32(reinterpret_cast<const unsigned char*>(input), reinterpret_cast<float*>(output), length * 2);
 }

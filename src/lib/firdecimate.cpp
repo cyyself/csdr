@@ -19,6 +19,9 @@ along with libcsdr.  If not, see <https://www.gnu.org/licenses/>.
 
 #include "firdecimate.hpp"
 #include "fir_internal.hpp"
+#ifdef CSDR_OPENCL
+#include "opencl/opencl_engine.hpp"
+#endif
 
 using namespace Csdr;
 
@@ -32,6 +35,9 @@ FirDecimate::FirDecimate(unsigned int decimation, float transitionBandwidth, Win
 {}
 
 FirDecimate::~FirDecimate() {
+#ifdef CSDR_OPENCL
+    OclAccel::unregisterFirExec(this);
+#endif
     delete lowpass;
 }
 
@@ -45,6 +51,11 @@ void FirDecimate::process() {
     // if this condition is not met, the calculation below produces impossible results due to negative numbers
     if (available < lpLen) return;
 
+#ifdef CSDR_OPENCL
+    if (OclAccel::firDecimateProcess(this, lowpass, decimation, lpLen, reader, writer)) {
+        return;
+    }
+#endif
 
     size_t samples = std::min((available - lpLen) / decimation, writeable);
     if (samples == 0) return;

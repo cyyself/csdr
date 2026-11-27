@@ -20,6 +20,9 @@ along with libcsdr.  If not, see <https://www.gnu.org/licenses/>.
 #include "filter.hpp"
 #include "fir_internal.hpp"
 #include "complex.hpp"
+#ifdef CSDR_OPENCL
+#include "opencl/opencl_engine.hpp"
+#endif
 
 #include <type_traits>
 
@@ -35,6 +38,15 @@ size_t SampleFilter<T>::apply(T *input, T *output, size_t size) {
     FirInternal::TapEntry entry;
     if (size > 0 && FirInternal::lookupFilter(this, entry)) {
         if (std::is_same<T, complex<float>>::value) {
+#ifdef CSDR_OPENCL
+            if (OclAccel::firRawComplexProcess(
+                    this,
+                    reinterpret_cast<const complex<float>*>(input),
+                    reinterpret_cast<complex<float>*>(output),
+                    size)) {
+                return size;
+            }
+#endif
             if (entry.kind == FirInternal::TapKind::REAL_COMPLEX) {
                 FirInternal::firProcessRealComplex(
                     reinterpret_cast<const complex<float>*>(input),
@@ -57,6 +69,15 @@ size_t SampleFilter<T>::apply(T *input, T *output, size_t size) {
                 return size;
             }
         } else if (std::is_same<T, float>::value && entry.kind == FirInternal::TapKind::REAL_FLOAT) {
+#ifdef CSDR_OPENCL
+            if (OclAccel::firRawFloatProcess(
+                    this,
+                    reinterpret_cast<const float*>(input),
+                    reinterpret_cast<float*>(output),
+                    size)) {
+                return size;
+            }
+#endif
             FirInternal::firProcessRealFloat(
                 reinterpret_cast<const float*>(input),
                 static_cast<const float*>(entry.taps),
@@ -91,12 +112,18 @@ FilterModule<T>::FilterModule(Filter<T> *filter): filter(filter) {}
 
 template <typename T>
 FilterModule<T>::~FilterModule() {
+#ifdef CSDR_OPENCL
+    OclAccel::unregisterFirExec(this);
+#endif
     delete filter;
 }
 
 template <typename T>
 void FilterModule<T>::setFilter(Filter<T>* filter) {
     std::lock_guard<std::mutex> lock(this->processMutex);
+#ifdef CSDR_OPENCL
+    OclAccel::unregisterFirExec(this);
+#endif
     delete this->filter;
     this->filter = filter;
 }
@@ -118,6 +145,29 @@ void FilterModule<T>::process() {
     // if this condition is not met, the calculation below produces impossible results due to negative numbers
     if (available < filterOverhead) return;
 
+#ifdef CSDR_OPENCL
+    if (std::is_same<T, complex<float>>::value) {
+        if (OclAccel::firFilterModuleComplexProcess(
+                this,
+                filter,
+                filterOverhead,
+                filter->getMinProcessingSize(),
+                reinterpret_cast<Reader<complex<float>>*>(this->reader),
+                reinterpret_cast<Writer<complex<float>>*>(this->writer))) {
+            return;
+        }
+    } else if (std::is_same<T, float>::value) {
+        if (OclAccel::firFilterModuleFloatProcess(
+                this,
+                filter,
+                filterOverhead,
+                filter->getMinProcessingSize(),
+                reinterpret_cast<Reader<float>*>(this->reader),
+                reinterpret_cast<Writer<float>*>(this->writer))) {
+            return;
+        }
+    }
+#endif
 
     size_t size = std::min(available - filterOverhead, writeable);
 

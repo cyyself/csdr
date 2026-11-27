@@ -45,6 +45,18 @@ include(cmake/DetectIfunc.cmake)
 
 pkg_check_modules(SAMPLERATE REQUIRED samplerate)
 
+option(USE_OPENCL "Enable OpenCL compute acceleration (runtime loaded via dlopen)" ON)
+if (USE_OPENCL)
+    find_path(OpenCL_INCLUDE_DIR CL/cl.h)
+    if (OpenCL_INCLUDE_DIR)
+        message(STATUS "OpenCL compute acceleration enabled (headers: ${OpenCL_INCLUDE_DIR})")
+        set(CSDR_ENABLE_OPENCL TRUE)
+    else()
+        message(STATUS "OpenCL headers not found; building without OpenCL acceleration")
+        set(CSDR_ENABLE_OPENCL FALSE)
+    endif()
+endif()
+
 if(NOT DEFINED CSDR_GPL)
     set(CSDR_GPL true)
 endif()
