@@ -107,17 +107,54 @@ void ShiftMath::process(complex<float> *input, complex<float> *output, size_t si
 
 CSDR_TARGET_CLONES
 void ShiftMath::process_fmv(complex<float>* input, complex<float>* output, size_t size) {
-    //rate *= 2;
-    //Shifts the complex spectrum. Basically a complex mixer. This version uses cmath.
-    float cosval, sinval;
-    for (int i = 0; i < size; i++) {
-        float phaseval = phase_increment * i + phase;
-        sincosf(phaseval, &sinval, &cosval);
-        output[i] = input[i] * complex<float>(cosval, sinval);
+    //Shifts the complex spectrum. Basically a complex mixer.
+    float dsin1 = sinf(phase_increment);
+    float dcos1 = cosf(phase_increment);
+    float dsin2 = sinf(phase_increment * 2.0f);
+    float dcos2 = cosf(phase_increment * 2.0f);
+    float dsin3 = sinf(phase_increment * 3.0f);
+    float dcos3 = cosf(phase_increment * 3.0f);
+    float dsin4 = sinf(phase_increment * 4.0f);
+    float dcos4 = cosf(phase_increment * 4.0f);
+
+    size_t idx = 0;
+    const double dPhaseInc = 2.0 * (double)rate * M_PI;
+    while (idx + 4 <= size) {
+        size_t chunkEnd = std::min(idx + (size_t)256, size & ~(size_t)3);
+        float c0, s0;
+        float anchor = (float)std::fmod(dPhaseInc * (double)idx + (double)phase, 2.0 * M_PI);
+        sincosf(anchor, &s0, &c0);
+        for (; idx < chunkEnd; idx += 4) {
+            float c1 = c0 * dcos1 - s0 * dsin1;
+            float s1 = s0 * dcos1 + c0 * dsin1;
+            float c2 = c0 * dcos2 - s0 * dsin2;
+            float s2 = s0 * dcos2 + c0 * dsin2;
+            float c3 = c0 * dcos3 - s0 * dsin3;
+            float s3 = s0 * dcos3 + c0 * dsin3;
+            float c4 = c0 * dcos4 - s0 * dsin4;
+            float s4 = s0 * dcos4 + c0 * dsin4;
+
+            output[idx + 0].i(c0 * input[idx + 0].i() - s0 * input[idx + 0].q());
+            output[idx + 0].q(s0 * input[idx + 0].i() + c0 * input[idx + 0].q());
+            output[idx + 1].i(c1 * input[idx + 1].i() - s1 * input[idx + 1].q());
+            output[idx + 1].q(s1 * input[idx + 1].i() + c1 * input[idx + 1].q());
+            output[idx + 2].i(c2 * input[idx + 2].i() - s2 * input[idx + 2].q());
+            output[idx + 2].q(s2 * input[idx + 2].i() + c2 * input[idx + 2].q());
+            output[idx + 3].i(c3 * input[idx + 3].i() - s3 * input[idx + 3].q());
+            output[idx + 3].q(s3 * input[idx + 3].i() + c3 * input[idx + 3].q());
+
+            c0 = c4;
+            s0 = s4;
+        }
     }
 
-    phase = phase_increment * size + phase;
-    while (phase > 2 * M_PI) phase -= 2 * M_PI;
-    while (phase < 0) phase += 2 * M_PI;
+    for (; idx < size; ++idx) {
+        float cosval, sinval;
+        float anchor = (float)std::fmod(dPhaseInc * (double)idx + (double)phase, 2.0 * M_PI);
+        sincosf(anchor, &sinval, &cosval);
+        output[idx] = input[idx] * complex<float>(cosval, sinval);
+    }
 
+    phase = (float)std::fmod(dPhaseInc * (double)size + (double)phase, 2.0 * M_PI);
+    if (phase < 0.0f) phase += 2.0f * (float)M_PI;
 }

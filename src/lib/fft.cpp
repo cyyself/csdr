@@ -60,7 +60,7 @@ void Fft::process() {
             if (window != nullptr) {
                 window->apply(reader->getReadPointer(), windowed, fftSize);
             } else {
-                memcpy(windowed, reader->getReadPointer(), fftSize);
+                std::memcpy(windowed, reader->getReadPointer(), sizeof(complex<float>) * fftSize);
             }
             fftwf_execute(plan);
             std::memcpy(writer->getWritePointer(), output_buffer, sizeof(complex<float>) * fftSize);
