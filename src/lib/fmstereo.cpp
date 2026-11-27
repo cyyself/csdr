@@ -29,16 +29,66 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
 #include "fmstereo.hpp"
+#include "fir_internal.hpp"
+#include "fmv.h"
 
 #include <algorithm>
 #include <vector>
 #include <complex>
 #include <cmath>
 #include <iostream>
+#include <type_traits>
 
 #define TEST_DIRECTFMINPUT false
 
 using namespace Csdr;
+
+namespace {
+
+CSDR_TARGET_CLONES
+static void monoInterpFloatKernel(
+    const float* __restrict input,
+    int inputBaseIdx,
+    float* __restrict output,
+    const float* __restrict invDenom,
+    float* __restrict coeffsBuf,
+    int numPoly,
+    int xifirst,
+    double& where,
+    double rate,
+    int maxCeilExclusive,
+    int& outCount,
+    int& lastIndex
+) {
+    int oi = 0;
+    int index = 0;
+    int ceilVal = static_cast<int>(std::ceil(where));
+    while (ceilVal < maxCeilExclusive) {
+        index = ceilVal - 1;
+        float xwhere = static_cast<float>(where - index);
+        coeffsBuf[0] = 1.0f;
+        for (int i = 1; i < numPoly; ++i) {
+            coeffsBuf[i] = coeffsBuf[i - 1] * (xwhere - static_cast<float>(xifirst + i - 1));
+        }
+        float suffix = 1.0f;
+        for (int i = numPoly - 1; i >= 0; --i) {
+            coeffsBuf[i] = (coeffsBuf[i] * suffix) * invDenom[i];
+            suffix *= (xwhere - static_cast<float>(xifirst + i));
+        }
+        float acc = 0.0f;
+        const float* p = input + (index - inputBaseIdx);
+        for (int i = 0; i < numPoly; ++i) {
+            acc += coeffsBuf[i] * p[i];
+        }
+        output[oi++] = acc;
+        where += rate;
+        ceilVal = static_cast<int>(std::ceil(where));
+    }
+    outCount = oi;
+    lastIndex = index;
+}
+
+} // namespace
 
 template <typename T>
 MonoFractionalDecimator<T>::MonoFractionalDecimator() {
@@ -92,7 +142,6 @@ typename MonoFractionalDecimator<T>::ProcessState MonoFractionalDecimator<T>::pr
     }
 
     ProcessState state;
-    state.output = std::vector<T>(writerWriteable);
 
     int oi = 0;
     int index_high;
@@ -106,40 +155,120 @@ typename MonoFractionalDecimator<T>::ProcessState MonoFractionalDecimator<T>::pr
     int num_poly = denom->num_poly_points;
     int limit = ceil_val + num_poly + filterLen;
 
-    while (limit < size) {
-        index = index_high - 1;
+    if (num_poly <= 0 || size <= (size_t)(num_poly + filterLen) || limit >= (int)size) {
+        state.input_processed = 0;
+        state.output_processed = 0;
+        return state;
+    }
 
-        int id = 0;
-        double xwhere = denomState->where - index;
-        for (int xi = denom->xifirst; xi <= denom->xilast; xi++) {
-            denomState->coeffs_buf[id] = 1;
-            for (int xj = denom->xifirst; xj <= denom->xilast; xj++) {
-                if (xi != xj) denomState->coeffs_buf[id] *= (xwhere - xj);
-            }
-            id++;
+    size_t maxOutFrames = std::min(writerWriteable, (size_t)std::ceil((double)size / rate) + 4);
+    state.output.resize(maxOutFrames);
+
+    if (std::is_same<T, float>::value && denomState->coeffs_buf.size() >= (size_t)num_poly) {
+        float stackInv[64];
+        std::vector<float> heapInv;
+        float* invDenom = stackInv;
+        if (num_poly > 64) {
+            heapInv.resize(num_poly);
+            invDenom = heapInv.data();
+        }
+        for (int i = 0; i < num_poly; ++i) {
+            invDenom[i] = 1.0f / denom->poly_precalc_denomiator[i];
         }
 
-        T acc = T(0);
-        if (denom->filter != nullptr) {
-            T* input_ptr = const_cast<T*>(input.data());
-            for (int i = 0; i < denom->num_poly_points; i++) {
-                SparseView<float> sparse = denom->filter->sparse(input_ptr);
-                acc += (denomState->coeffs_buf[i] / denom->poly_precalc_denomiator[i]) * sparse[index + i];
-            }
+        int maxCeilExclusive = (int)size - num_poly - (int)filterLen;
+        const float* inPtr = reinterpret_cast<const float*>(input.data());
+        float* outPtr = reinterpret_cast<float*>(state.output.data());
+
+        if (denom->filter == nullptr) {
+            monoInterpFloatKernel(
+                inPtr, 0, outPtr, invDenom, denomState->coeffs_buf.data(),
+                num_poly, denom->xifirst, denomState->where, rate,
+                maxCeilExclusive, oi, index
+            );
         } else {
-            for (int i = 0; i < denom->num_poly_points; i++) {
-                acc += (denomState->coeffs_buf[i] / denom->poly_precalc_denomiator[i]) * (input[index + i]);
+            FirInternal::TapEntry tapEntry;
+            int firstIdx = ceil_val - 1;
+            if (firstIdx >= 0 && FirInternal::lookupFilter(denom->filter, tapEntry) &&
+                tapEntry.kind == FirInternal::TapKind::REAL_FLOAT) {
+                size_t spanLen = (size_t)(maxCeilExclusive - 1 - firstIdx + num_poly);
+                thread_local std::vector<float> tlFiltered;
+                if (tlFiltered.size() < spanLen) tlFiltered.resize(spanLen);
+                FirInternal::firProcessRealFloat(
+                    inPtr + firstIdx,
+                    static_cast<const float*>(tapEntry.taps),
+                    tapEntry.length,
+                    1u,
+                    tlFiltered.data(),
+                    spanLen
+                );
+                monoInterpFloatKernel(
+                    tlFiltered.data(), firstIdx, outPtr, invDenom, denomState->coeffs_buf.data(),
+                    num_poly, denom->xifirst, denomState->where, rate,
+                    maxCeilExclusive, oi, index
+                );
+            } else {
+                SparseView<float> sparse = denom->filter->sparse(const_cast<T*>(input.data()));
+                while (limit < (int)size) {
+                    index = index_high - 1;
+                    float xwhere = (float)(denomState->where - index);
+                    denomState->coeffs_buf[0] = 1.0f;
+                    for (int i = 1; i < num_poly; ++i) {
+                        denomState->coeffs_buf[i] = denomState->coeffs_buf[i - 1] * (xwhere - (float)(denom->xifirst + i - 1));
+                    }
+                    float suffix = 1.0f;
+                    for (int i = num_poly - 1; i >= 0; --i) {
+                        denomState->coeffs_buf[i] = (denomState->coeffs_buf[i] * suffix) * invDenom[i];
+                        suffix *= (xwhere - (float)(denom->xifirst + i));
+                    }
+                    T acc = T(0);
+                    for (int i = 0; i < num_poly; ++i) {
+                        acc += denomState->coeffs_buf[i] * sparse[index + i];
+                    }
+                    state.output[oi++] = acc;
+                    denomState->where += rate;
+                    ceil_val = static_cast<int>(std::ceil(denomState->where));
+                    index_high = ceil_val;
+                    limit = ceil_val + num_poly + filterLen;
+                }
             }
         }
+    } else {
+        while (limit < (int)size) {
+            index = index_high - 1;
 
-        state.output[oi++] = acc;
-        denomState->where += rate;
+            int id = 0;
+            double xwhere = denomState->where - index;
+            for (int xi = denom->xifirst; xi <= denom->xilast; xi++) {
+                denomState->coeffs_buf[id] = 1;
+                for (int xj = denom->xifirst; xj <= denom->xilast; xj++) {
+                    if (xi != xj) denomState->coeffs_buf[id] *= (xwhere - xj);
+                }
+                id++;
+            }
 
-        ceil_val = static_cast<int>(std::ceil(denomState->where));
-        index_high = ceil_val;
+            T acc = T(0);
+            if (denom->filter != nullptr) {
+                T* input_ptr = const_cast<T*>(input.data());
+                SparseView<float> sparse = denom->filter->sparse(input_ptr);
+                for (int i = 0; i < denom->num_poly_points; i++) {
+                    acc += (denomState->coeffs_buf[i] / denom->poly_precalc_denomiator[i]) * sparse[index + i];
+                }
+            } else {
+                for (int i = 0; i < denom->num_poly_points; i++) {
+                    acc += (denomState->coeffs_buf[i] / denom->poly_precalc_denomiator[i]) * (input[index + i]);
+                }
+            }
 
-        num_poly = denom->num_poly_points;
-        limit = ceil_val + num_poly + filterLen;
+            state.output[oi++] = acc;
+            denomState->where += rate;
+
+            ceil_val = static_cast<int>(std::ceil(denomState->where));
+            index_high = ceil_val;
+
+            num_poly = denom->num_poly_points;
+            limit = ceil_val + num_poly + filterLen;
+        }
     }
 
     if (oi == 0) {

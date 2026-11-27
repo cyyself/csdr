@@ -18,7 +18,10 @@ along with libcsdr.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 #include "filter.hpp"
+#include "fir_internal.hpp"
 #include "complex.hpp"
+
+#include <type_traits>
 
 using namespace Csdr;
 
@@ -29,6 +32,43 @@ SparseView<T> SampleFilter<T>::sparse(T* data) {
 
 template <typename T>
 size_t SampleFilter<T>::apply(T *input, T *output, size_t size) {
+    FirInternal::TapEntry entry;
+    if (size > 0 && FirInternal::lookupFilter(this, entry)) {
+        if (std::is_same<T, complex<float>>::value) {
+            if (entry.kind == FirInternal::TapKind::REAL_COMPLEX) {
+                FirInternal::firProcessRealComplex(
+                    reinterpret_cast<const complex<float>*>(input),
+                    static_cast<const float*>(entry.taps),
+                    entry.length,
+                    1u,
+                    reinterpret_cast<complex<float>*>(output),
+                    size
+                );
+                return size;
+            } else if (entry.kind == FirInternal::TapKind::COMPLEX_COMPLEX) {
+                FirInternal::firProcessComplexComplex(
+                    reinterpret_cast<const complex<float>*>(input),
+                    static_cast<const complex<float>*>(entry.taps),
+                    entry.length,
+                    1u,
+                    reinterpret_cast<complex<float>*>(output),
+                    size
+                );
+                return size;
+            }
+        } else if (std::is_same<T, float>::value && entry.kind == FirInternal::TapKind::REAL_FLOAT) {
+            FirInternal::firProcessRealFloat(
+                reinterpret_cast<const float*>(input),
+                static_cast<const float*>(entry.taps),
+                entry.length,
+                1u,
+                reinterpret_cast<float*>(output),
+                size
+            );
+            return size;
+        }
+    }
+
     for (size_t i = 0; i < size; i++) {
         output[i] = processSample(input, i);
     }
@@ -77,6 +117,7 @@ void FilterModule<T>::process() {
     // sanity check
     // if this condition is not met, the calculation below produces impossible results due to negative numbers
     if (available < filterOverhead) return;
+
 
     size_t size = std::min(available - filterOverhead, writeable);
 

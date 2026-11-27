@@ -18,11 +18,25 @@ along with libcsdr.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 #include "amdemod.hpp"
+#include "fmv.h"
+
+#include <cmath>
 
 using namespace Csdr;
 
-void AmDemod::process(complex<float>* input, float* output, size_t work_size) {
-    for (size_t i = 0; i < work_size; i++) {
-        output[i] = std::abs(input[i]);
+namespace {
+
+CSDR_TARGET_CLONES
+static void amDemodKernel(const float* __restrict inReIm, float* __restrict output, size_t workSize) {
+    for (size_t i = 0; i < workSize; ++i) {
+        float re = inReIm[2 * i + 0];
+        float im = inReIm[2 * i + 1];
+        output[i] = std::sqrt(re * re + im * im);
     }
+}
+
+} // namespace
+
+void AmDemod::process(complex<float>* input, float* output, size_t work_size) {
+    amDemodKernel(reinterpret_cast<const float*>(input), output, work_size);
 }

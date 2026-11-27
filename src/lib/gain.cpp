@@ -18,18 +18,32 @@ along with libcsdr.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 #include "gain.hpp"
+#include "fmv.h"
 
 using namespace Csdr;
 
+namespace {
+
+CSDR_TARGET_CLONES
+static void gainFloatKernel(const float* __restrict in, float* __restrict out, size_t n, float g) {
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = in[i] * g;
+    }
+}
+
+} // namespace
 
 template<typename T>
 Gain<T>::Gain(float gain): gain(gain) {}
 
-template<typename T>
-void Gain<T>::process(T *input, T *output, size_t size) {
-    for (size_t i = 0; i < size; i++) {
-        output[i] = static_cast<T>(input[i] * gain);
-    }
+template<>
+void Gain<float>::process(float *input, float *output, size_t size) {
+    gainFloatKernel(input, output, size, gain);
+}
+
+template<>
+void Gain<complex<float>>::process(complex<float> *input, complex<float> *output, size_t size) {
+    gainFloatKernel(reinterpret_cast<const float*>(input), reinterpret_cast<float*>(output), size * 2, gain);
 }
 
 namespace Csdr {

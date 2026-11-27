@@ -19,59 +19,80 @@ along with libcsdr.  If not, see <https://www.gnu.org/licenses/>.
 
 #include "converter.hpp"
 #include "complex.hpp"
+#include "fmv.h"
 
 #include <climits>
 
 using namespace Csdr;
 
-template <> void Converter<float, short>::process(float* input, short* output, size_t length) {
-    for (int i = 0; i < length; i++) {
-         output[i] = input[i] * SHRT_MAX;
+namespace {
+
+CSDR_TARGET_CLONES
+static void convF32ToS16(const float* __restrict in, short* __restrict out, size_t n) {
+    const float scale = (float)SHRT_MAX;
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = (short)(in[i] * scale);
     }
+}
+
+CSDR_TARGET_CLONES
+static void convS16ToF32(const short* __restrict in, float* __restrict out, size_t n) {
+    const float invScale = 1.0f / (float)SHRT_MAX;
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = (float)in[i] * invScale;
+    }
+}
+
+CSDR_TARGET_CLONES
+static void convU8ToF32(const unsigned char* __restrict in, float* __restrict out, size_t n) {
+    const float invScale = 1.0f / ((float)UCHAR_MAX * 0.5f);
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = (float)in[i] * invScale - 1.0f;
+    }
+}
+
+CSDR_TARGET_CLONES
+static void convF32ToU8(const float* __restrict in, unsigned char* __restrict out, size_t n) {
+    const float scale = (float)UCHAR_MAX * 0.5f;
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = (unsigned char)(in[i] * scale + 128.0f);
+    }
+}
+
+} // namespace
+
+template <> void Converter<float, short>::process(float* input, short* output, size_t length) {
+    convF32ToS16(input, output, length);
 }
 
 template <> void Converter<short, float>::process(short* input, float* output, size_t length) {
-    for (int i = 0; i < length; i++) {
-        output[i] = (float) input[i] / SHRT_MAX;
-    }
+    convS16ToF32(input, output, length);
 }
 
 template <> void Converter<unsigned char, float>::process(unsigned char *input, float *output, size_t length) {
-    for (int i = 0; i < length; i++) {
-        output[i] = ((float) input[i]) / (UCHAR_MAX / 2.0) - 1.0;
-    }
+    convU8ToF32(input, output, length);
 }
 
 template <> void Converter<float, unsigned char>::process(float *input, unsigned char *output, size_t length) {
-    for(int i=0; i < length; i++) {
-        output[i] = input[i] * UCHAR_MAX * 0.5 + 128;
-    }
+    convF32ToU8(input, output, length);
 }
 
 template <>
 void Converter<complex<float>, complex<short>>::process(complex<float> *input, complex<short> *output, size_t length) {
-    for (int i = 0; i < length * 2; i++) {
-        ((short*) output)[i] = ((float*) input)[i] * SHRT_MAX;
-    }
+    convF32ToS16(reinterpret_cast<const float*>(input), reinterpret_cast<short*>(output), length * 2);
 }
 
 template <>
 void Converter<complex<short>, complex<float>>::process(complex<short> *input, complex<float>* output, size_t length) {
-    for (int i = 0; i < length * 2; i++) {
-        ((float*) output)[i] = (float) ((short*) input)[i] / SHRT_MAX;
-    }
+    convS16ToF32(reinterpret_cast<const short*>(input), reinterpret_cast<float*>(output), length * 2);
 }
 
 template<>
 void Converter<complex<float>, complex<unsigned char>>::process(complex<float> *input, complex<unsigned char> *output, size_t length) {
-    for (int i = 0; i < length * 2; i++) {
-        ((unsigned char*) output)[i] = ((float*) input)[i] * UCHAR_MAX * 0.5 + 128;
-    }
+    convF32ToU8(reinterpret_cast<const float*>(input), reinterpret_cast<unsigned char*>(output), length * 2);
 }
 
 template <>
 void Converter<complex<unsigned char>, complex<float>>::process(complex<unsigned char> *input, complex<float> *output, size_t length) {
-    for (int i = 0; i < length * 2; i++) {
-        ((float*) output)[i] = ((float) ((unsigned char*) input)[i]) / (UCHAR_MAX / 2.0) - 1.0;
-    }
+    convU8ToF32(reinterpret_cast<const unsigned char*>(input), reinterpret_cast<float*>(output), length * 2);
 }

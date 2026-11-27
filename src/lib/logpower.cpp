@@ -30,25 +30,29 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
 #include "logpower.hpp"
+#include "fmv.h"
 
-#include <iostream>
+#include <cmath>
 
 using namespace Csdr;
+
+namespace {
+
+CSDR_TARGET_CLONES
+static void logPowerKernel(const float* __restrict inReIm, float* __restrict output, size_t size, float addDb) {
+    for (size_t i = 0; i < size; ++i) {
+        float re = inReIm[2 * i + 0];
+        float im = inReIm[2 * i + 1];
+        output[i] = 10.0f * std::log10(re * re + im * im) + addDb;
+    }
+}
+
+} // namespace
 
 LogPower::LogPower(float add_db): add_db(add_db) {}
 
 LogPower::LogPower(): LogPower(0.0) {}
 
 void LogPower::process(complex<float>* input, float* output, size_t size) {
-    for (int i = 0; i < size; i++) {
-        output[i] = std::norm(input[i]);
-    }
-
-    for (int i = 0; i < size; i++) {
-        output[i] = std::log10(output[i]);
-    }
-
-    for (int i = 0; i < size; i++) {
-        output[i] = 10.0f * output[i] + add_db;
-    }
+    logPowerKernel(reinterpret_cast<const float*>(input), output, size, add_db);
 }

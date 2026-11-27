@@ -31,9 +31,30 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "window.hpp"
 #include "complex.hpp"
+#include "fmv.h"
 #include <cmath>
 
 using namespace Csdr;
+
+namespace {
+
+CSDR_TARGET_CLONES
+static void precalcApplyFloat(const float* __restrict input, const float* __restrict wt, float* __restrict output, size_t size) {
+    for (size_t i = 0; i < size; ++i) {
+        output[i] = input[i] * wt[i];
+    }
+}
+
+CSDR_TARGET_CLONES
+static void precalcApplyComplex(const float* __restrict inReIm, const float* __restrict wt, float* __restrict outReIm, size_t size) {
+    for (size_t i = 0; i < size; ++i) {
+        float w = wt[i];
+        outReIm[2 * i + 0] = inReIm[2 * i + 0] * w;
+        outReIm[2 * i + 1] = inReIm[2 * i + 1] * w;
+    }
+}
+
+} // namespace
 
 template<> void Window::apply<float>(float* input, float* output, size_t size) {
     for (size_t i = 0; i <size; i++) {
@@ -67,16 +88,11 @@ PrecalculatedWindow::~PrecalculatedWindow() {
 }
 
 template<> void PrecalculatedWindow::apply<float>(float* input, float* output, size_t size) {
-	for (size_t i = 0; i < size; i++) {
-		output[i] = input[i] * windowt[i];
-	}
+    precalcApplyFloat(input, windowt, output, size);
 }
 
 template<> void PrecalculatedWindow::apply<complex<float>>(complex<float>* input, complex<float>* output, size_t size) {
-    for (size_t i = 0; i < size; i++) {
-        output[i].i(input[i].i() * windowt[i]);
-        output[i].q(input[i].q() * windowt[i]);
-    }
+    precalcApplyComplex(reinterpret_cast<const float*>(input), windowt, reinterpret_cast<float*>(output), size);
 }
 
 float BoxcarWindow::kernel(float rate) {

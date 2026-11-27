@@ -31,6 +31,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "fftfilter.hpp"
 #include "fir.hpp"
+#include "fmv.h"
 
 #include <cstring>
 
@@ -41,6 +42,33 @@ using namespace Csdr;
 #else
 #define CSDR_FFTW_FLAGS (FFTW_DESTROY_INPUT | FFTW_MEASURE)
 #endif
+
+namespace {
+
+CSDR_TARGET_CLONES
+static void fftComplexMulKernel(const float* __restrict inReIm, const float* __restrict tapsReIm, float* __restrict outReIm, size_t fftSize) {
+    for (size_t i = 0; i < fftSize; ++i) {
+        float ar = inReIm[2 * i + 0];
+        float ai = inReIm[2 * i + 1];
+        float br = tapsReIm[2 * i + 0];
+        float bi = tapsReIm[2 * i + 1];
+        outReIm[2 * i + 0] = ar * br - ai * bi;
+        outReIm[2 * i + 1] = ar * bi + ai * br;
+    }
+}
+
+CSDR_TARGET_CLONES
+static void fftScaleOverlapKernel(float* __restrict resultReIm, const float* __restrict overlapReIm, size_t ovrFloats, size_t totalFloats, float invFftSize) {
+    size_t i = 0;
+    for (; i < ovrFloats; ++i) {
+        resultReIm[i] = resultReIm[i] * invFftSize + overlapReIm[i];
+    }
+    for (; i < totalFloats; ++i) {
+        resultReIm[i] *= invFftSize;
+    }
+}
+
+} // namespace
 
 template <typename T>
 FftFilter<T>::FftFilter(size_t fftSize):
@@ -83,37 +111,40 @@ template<typename T>
 size_t FftFilter<T>::apply(T *input, T *output, size_t size) {
     // use the overlap & add method for filtering
 
-    // copy input but only partially fill fft input
+    // copy input and zero-pad remainder (FFTW_DESTROY_INPUT clobbers forwardInput)
     std::memcpy(forwardInput, input, sizeof(T) * inputSize);
+    if (fftSize > inputSize) {
+        std::memset(reinterpret_cast<complex<float>*>(forwardInput) + inputSize, 0, sizeof(complex<float>) * (fftSize - inputSize));
+    }
 
     // calculate FFT on input buffer
     fftwf_execute(forwardPlan);
 
-    auto* in = (complex<float>*) forwardOutput;
-    auto* out = (complex<float>*) inverseInput;
-
     // multiply the filter and the input
-    for (size_t i = 0; i < fftSize; i++) {
-        out[i] = in[i] * taps[i];
-    }
+    fftComplexMulKernel(
+        reinterpret_cast<const float*>(forwardOutput),
+        reinterpret_cast<const float*>(taps),
+        reinterpret_cast<float*>(inverseInput),
+        fftSize
+    );
 
     // calculate inverse FFT on multiplied buffer
     fftwf_execute(inversePlan);
 
-    // add the overlap of the previous segment
-    auto result = (complex<float>*) inverseOutput;
+    // fuse normalization + overlap-add in a single SIMD pass
+    auto* result = reinterpret_cast<complex<float>*>(inverseOutput);
+    size_t ovrLen = (taps_length > 0) ? (taps_length - 1) : 0;
+    fftScaleOverlapKernel(
+        reinterpret_cast<float*>(result),
+        reinterpret_cast<const float*>(overlap),
+        ovrLen * 2,
+        fftSize * 2,
+        1.0f / (float)fftSize
+    );
 
-    for (size_t i = 0; i < fftSize; i++) {
-        result[i] /= fftSize;
+    if (ovrLen > 0) {
+        std::memcpy(overlap, result + inputSize, sizeof(complex<float>) * ovrLen);
     }
-
-    for (size_t i = 0; i < taps_length - 1; i++) {
-        result[i] = result[i] + overlap[i];
-    }
-
-    std::memcpy(overlap, result + inputSize, sizeof(complex<float>) * (taps_length - 1));
-
-    // copy input but only partially fill fft input
     std::memcpy(output, result, sizeof(T) * inputSize);
 
     return inputSize;

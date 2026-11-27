@@ -30,16 +30,269 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
 #include "fir.hpp"
+#include "fir_internal.hpp"
 #include "complex.hpp"
 #include "fmv.h"
 
 #include <cmath>
 #include <cstring>
 #include <fftw3.h>
-
 #include <iostream>
+#include <mutex>
+#include <type_traits>
+#include <unordered_map>
 
 using namespace Csdr;
+
+namespace {
+
+struct CpuFirRegistry {
+    std::mutex mtx;
+    std::unordered_map<const void*, FirInternal::TapEntry> entries;
+};
+
+CpuFirRegistry& cpuFirReg() {
+    static CpuFirRegistry* r = new CpuFirRegistry();
+    return *r;
+}
+
+template <typename T, typename U>
+void registerFirInstance(const FirFilter<T, U>* self, const U* taps, size_t length) {
+    if (!taps || length == 0) return;
+    if (std::is_same<T, complex<float>>::value && std::is_same<U, float>::value) {
+        FirInternal::registerFilter(self, taps, length, FirInternal::TapKind::REAL_COMPLEX);
+    } else if (std::is_same<T, complex<float>>::value && std::is_same<U, complex<float>>::value) {
+        FirInternal::registerFilter(self, taps, length, FirInternal::TapKind::COMPLEX_COMPLEX);
+    } else if (std::is_same<T, float>::value && std::is_same<U, float>::value) {
+        FirInternal::registerFilter(self, taps, length, FirInternal::TapKind::REAL_FLOAT);
+    }
+}
+
+CSDR_TARGET_CLONES
+void firRealComplexKernel(
+    const float* __restrict inReIm,
+    const float* __restrict taps,
+    size_t tapsLen,
+    size_t stepFloats,
+    float* __restrict outReIm,
+    size_t outCount
+) {
+    size_t m = 0;
+    for (; m + 4 <= outCount; m += 4) {
+        const float* p0 = inReIm + (m + 0) * stepFloats;
+        const float* p1 = inReIm + (m + 1) * stepFloats;
+        const float* p2 = inReIm + (m + 2) * stepFloats;
+        const float* p3 = inReIm + (m + 3) * stepFloats;
+        float r0 = 0.0f, i0 = 0.0f;
+        float r1 = 0.0f, i1 = 0.0f;
+        float r2 = 0.0f, i2 = 0.0f;
+        float r3 = 0.0f, i3 = 0.0f;
+        for (size_t t = 0; t < tapsLen; ++t) {
+            float h = taps[t];
+            r0 += p0[2 * t + 0] * h;
+            i0 += p0[2 * t + 1] * h;
+            r1 += p1[2 * t + 0] * h;
+            i1 += p1[2 * t + 1] * h;
+            r2 += p2[2 * t + 0] * h;
+            i2 += p2[2 * t + 1] * h;
+            r3 += p3[2 * t + 0] * h;
+            i3 += p3[2 * t + 1] * h;
+        }
+        outReIm[2 * (m + 0) + 0] = r0;
+        outReIm[2 * (m + 0) + 1] = i0;
+        outReIm[2 * (m + 1) + 0] = r1;
+        outReIm[2 * (m + 1) + 1] = i1;
+        outReIm[2 * (m + 2) + 0] = r2;
+        outReIm[2 * (m + 2) + 1] = i2;
+        outReIm[2 * (m + 3) + 0] = r3;
+        outReIm[2 * (m + 3) + 1] = i3;
+    }
+    for (; m < outCount; ++m) {
+        const float* p = inReIm + m * stepFloats;
+        float r = 0.0f, im = 0.0f;
+        for (size_t t = 0; t < tapsLen; ++t) {
+            float h = taps[t];
+            r += p[2 * t + 0] * h;
+            im += p[2 * t + 1] * h;
+        }
+        outReIm[2 * m + 0] = r;
+        outReIm[2 * m + 1] = im;
+    }
+}
+
+CSDR_TARGET_CLONES
+void firComplexComplexKernel(
+    const float* __restrict inReIm,
+    const float* __restrict tapsReIm,
+    size_t tapsLen,
+    size_t stepFloats,
+    float* __restrict outReIm,
+    size_t outCount
+) {
+    size_t m = 0;
+    for (; m + 4 <= outCount; m += 4) {
+        const float* p0 = inReIm + (m + 0) * stepFloats;
+        const float* p1 = inReIm + (m + 1) * stepFloats;
+        const float* p2 = inReIm + (m + 2) * stepFloats;
+        const float* p3 = inReIm + (m + 3) * stepFloats;
+        float r0 = 0.0f, i0 = 0.0f;
+        float r1 = 0.0f, i1 = 0.0f;
+        float r2 = 0.0f, i2 = 0.0f;
+        float r3 = 0.0f, i3 = 0.0f;
+        for (size_t t = 0; t < tapsLen; ++t) {
+            float hr = tapsReIm[2 * t + 0];
+            float hi = tapsReIm[2 * t + 1];
+            float d0r = p0[2 * t + 0], d0i = p0[2 * t + 1];
+            float d1r = p1[2 * t + 0], d1i = p1[2 * t + 1];
+            float d2r = p2[2 * t + 0], d2i = p2[2 * t + 1];
+            float d3r = p3[2 * t + 0], d3i = p3[2 * t + 1];
+            r0 += d0r * hr - d0i * hi;
+            i0 += d0r * hi + d0i * hr;
+            r1 += d1r * hr - d1i * hi;
+            i1 += d1r * hi + d1i * hr;
+            r2 += d2r * hr - d2i * hi;
+            i2 += d2r * hi + d2i * hr;
+            r3 += d3r * hr - d3i * hi;
+            i3 += d3r * hi + d3i * hr;
+        }
+        outReIm[2 * (m + 0) + 0] = r0;
+        outReIm[2 * (m + 0) + 1] = i0;
+        outReIm[2 * (m + 1) + 0] = r1;
+        outReIm[2 * (m + 1) + 1] = i1;
+        outReIm[2 * (m + 2) + 0] = r2;
+        outReIm[2 * (m + 2) + 1] = i2;
+        outReIm[2 * (m + 3) + 0] = r3;
+        outReIm[2 * (m + 3) + 1] = i3;
+    }
+    for (; m < outCount; ++m) {
+        const float* p = inReIm + m * stepFloats;
+        float r = 0.0f, im = 0.0f;
+        for (size_t t = 0; t < tapsLen; ++t) {
+            float hr = tapsReIm[2 * t + 0];
+            float hi = tapsReIm[2 * t + 1];
+            float dr = p[2 * t + 0], di = p[2 * t + 1];
+            r += dr * hr - di * hi;
+            im += dr * hi + di * hr;
+        }
+        outReIm[2 * m + 0] = r;
+        outReIm[2 * m + 1] = im;
+    }
+}
+
+CSDR_TARGET_CLONES
+void firRealFloatKernel(
+    const float* __restrict input,
+    const float* __restrict taps,
+    size_t tapsLen,
+    size_t decimation,
+    float* __restrict output,
+    size_t outCount
+) {
+    size_t m = 0;
+    for (; m + 4 <= outCount; m += 4) {
+        const float* p0 = input + (m + 0) * decimation;
+        const float* p1 = input + (m + 1) * decimation;
+        const float* p2 = input + (m + 2) * decimation;
+        const float* p3 = input + (m + 3) * decimation;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (size_t t = 0; t < tapsLen; ++t) {
+            float h = taps[t];
+            a0 += p0[t] * h;
+            a1 += p1[t] * h;
+            a2 += p2[t] * h;
+            a3 += p3[t] * h;
+        }
+        output[m + 0] = a0;
+        output[m + 1] = a1;
+        output[m + 2] = a2;
+        output[m + 3] = a3;
+    }
+    for (; m < outCount; ++m) {
+        const float* p = input + m * decimation;
+        float a = 0.0f;
+        for (size_t t = 0; t < tapsLen; ++t) {
+            a += p[t] * taps[t];
+        }
+        output[m] = a;
+    }
+}
+
+} // namespace
+
+namespace Csdr {
+namespace FirInternal {
+
+void registerFilter(const void* filterPtr, const void* taps, size_t length, TapKind kind) {
+    TapEntry e;
+    e.taps = taps;
+    e.length = length;
+    e.kind = kind;
+    std::lock_guard<std::mutex> lk(cpuFirReg().mtx);
+    cpuFirReg().entries[filterPtr] = e;
+}
+
+void unregisterFilter(const void* filterPtr) {
+    std::lock_guard<std::mutex> lk(cpuFirReg().mtx);
+    cpuFirReg().entries.erase(filterPtr);
+}
+
+bool lookupFilter(const void* filterPtr, TapEntry& out) {
+    std::lock_guard<std::mutex> lk(cpuFirReg().mtx);
+    auto it = cpuFirReg().entries.find(filterPtr);
+    if (it == cpuFirReg().entries.end()) return false;
+    out = it->second;
+    return true;
+}
+
+void firProcessRealComplex(
+    const complex<float>* input,
+    const float* taps,
+    size_t tapsLen,
+    unsigned int decimation,
+    complex<float>* output,
+    size_t outCount
+) {
+    firRealComplexKernel(
+        reinterpret_cast<const float*>(input),
+        taps,
+        tapsLen,
+        (size_t)decimation * 2,
+        reinterpret_cast<float*>(output),
+        outCount
+    );
+}
+
+void firProcessComplexComplex(
+    const complex<float>* input,
+    const complex<float>* taps,
+    size_t tapsLen,
+    unsigned int decimation,
+    complex<float>* output,
+    size_t outCount
+) {
+    firComplexComplexKernel(
+        reinterpret_cast<const float*>(input),
+        reinterpret_cast<const float*>(taps),
+        tapsLen,
+        (size_t)decimation * 2,
+        reinterpret_cast<float*>(output),
+        outCount
+    );
+}
+
+void firProcessRealFloat(
+    const float* input,
+    const float* taps,
+    size_t tapsLen,
+    unsigned int decimation,
+    float* output,
+    size_t outCount
+) {
+    firRealFloatKernel(input, taps, tapsLen, (size_t)decimation, output, outCount);
+}
+
+} // namespace FirInternal
+} // namespace Csdr
 
 template <typename T, typename U>
 FirFilter<T, U>::FirFilter(size_t length) {
@@ -50,10 +303,12 @@ template <typename T, typename U>
 FirFilter<T, U>::FirFilter(U* taps, size_t length): FirFilter(length) {
     // better to copy the taps to our memory since that is aligned
     std::memcpy(this->taps, taps, sizeof(U) * length);
+    registerFirInstance(this, this->taps, length);
 }
 
 template <typename T, typename U>
 FirFilter<T, U>::~FirFilter() {
+    FirInternal::unregisterFilter(this);
     free(taps);
 }
 
@@ -170,6 +425,7 @@ LowPassFilter<T>::LowPassFilter(float cutoff, float transition, Window *window):
     memcpy(this->taps, taps, sizeof(float) * this->taps_length);
     free(taps);
     delete generator;
+    registerFirInstance(this, this->taps, this->taps_length);
 }
 
 BandPassTapGenerator::BandPassTapGenerator(float lowcut, float highcut, Window *window):
@@ -213,6 +469,7 @@ BandPassFilter<T>::BandPassFilter(float lowcut, float highcut, float transition,
     memcpy(this->taps, taps, sizeof(complex<float>) * this->taps_length);
     delete generator;
     free(taps);
+    registerFirInstance(this, this->taps, this->taps_length);
 }
 
 namespace Csdr {

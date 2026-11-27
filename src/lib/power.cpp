@@ -18,11 +18,51 @@ along with libcsdr.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 #include "power.hpp"
+#include "fmv.h"
 
+#include <cmath>
 #include <cstring>
+#include <type_traits>
 #include <utility>
 
 using namespace Csdr;
+
+namespace {
+
+CSDR_TARGET_CLONES
+static float powerFloatKernel(const float* __restrict in, size_t length, unsigned int decimation) {
+    float p = 0.0f;
+    if (decimation == 1) {
+        for (size_t i = 0; i < length; ++i) {
+            p += in[i] * in[i];
+        }
+    } else {
+        for (size_t i = 0; i < length; i += decimation) {
+            p += in[i] * in[i];
+        }
+    }
+    return p;
+}
+
+CSDR_TARGET_CLONES
+static float powerComplexKernel(const float* __restrict inReIm, size_t length, unsigned int decimation) {
+    float p = 0.0f;
+    if (decimation == 1) {
+        size_t n = length * 2;
+        for (size_t i = 0; i < n; ++i) {
+            p += inReIm[i] * inReIm[i];
+        }
+    } else {
+        for (size_t i = 0; i < length; i += decimation) {
+            float r = inReIm[2 * i + 0];
+            float q = inReIm[2 * i + 1];
+            p += r * r + q * q;
+        }
+    }
+    return p;
+}
+
+} // namespace
 
 template <typename T>
 Power<T>::Power(size_t length, unsigned int decimation, std::function<void(float)> callback):
@@ -44,10 +84,9 @@ void Power<T>::process() {
     T* input = this->reader->getReadPointer();
     size_t length = this->getLength();
 
-    float power = 0.0f;
-    for (size_t i = 0; i < length; i += decimation) {
-        power += std::norm(input[i]);
-    }
+    float power = std::is_same<T, float>::value
+        ? powerFloatKernel(reinterpret_cast<const float*>(input), length, decimation)
+        : powerComplexKernel(reinterpret_cast<const float*>(input), length, decimation);
 
     // compute average power
     power /= ceilf((float) length / decimation);

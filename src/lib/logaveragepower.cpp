@@ -30,10 +30,33 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
 #include "logaveragepower.hpp"
+#include "fmv.h"
 
+#include <cmath>
 #include <cstring>
 
 using namespace Csdr;
+
+namespace {
+
+CSDR_TARGET_CLONES
+static void accumulateNormKernel(const float* __restrict inReIm, float* __restrict collector, size_t fftSize) {
+    for (size_t i = 0; i < fftSize; ++i) {
+        float re = inReIm[2 * i + 0];
+        float im = inReIm[2 * i + 1];
+        collector[i] += re * re + im * im;
+    }
+}
+
+CSDR_TARGET_CLONES
+static void finalizeLogDbKernel(float* __restrict collector, float* __restrict output, size_t fftSize, float correction) {
+    for (size_t i = 0; i < fftSize; ++i) {
+        output[i] = 10.0f * std::log10(collector[i]) + correction;
+        collector[i] = 0.0f;
+    }
+}
+
+} // namespace
 
 LogAveragePower::LogAveragePower(unsigned int fftSize, unsigned int avgNumber, float add_db): fftSize(fftSize), avgNumber(avgNumber), add_db(add_db) {
     collector = (float*) malloc(sizeof(float) * fftSize);
@@ -58,25 +81,13 @@ bool LogAveragePower::canProcess() {
 void LogAveragePower::process() {
     std::lock_guard<std::mutex> lock(processMutex);
     complex<float>* input = reader->getReadPointer();
-    for (int i = 0; i < fftSize; i++) {
-        collector[i] += std::norm(input[i]);
-    }
+    accumulateNormKernel(reinterpret_cast<const float*>(input), collector, fftSize);
     reader->advance(fftSize);
     if (++collected == avgNumber) {
         float* output = writer->getWritePointer();
-        float correction = add_db - 10.0f * std::log10(avgNumber);
-
-        for (int i = 0; i < fftSize; i++) {
-            output[i] = std::log10(collector[i]);
-        }
-
-        for (int i = 0; i < fftSize; i++) {
-            output[i] = 10.0f * output[i] + correction;
-        }
-
+        float correction = add_db - 10.0f * std::log10((float)avgNumber);
+        finalizeLogDbKernel(collector, output, fftSize, correction);
         writer->advance(fftSize);
-
-        std::memset(collector, 0, sizeof(float) * fftSize);
         collected = 0;
     }
 }

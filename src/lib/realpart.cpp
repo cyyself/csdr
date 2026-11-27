@@ -18,11 +18,21 @@ along with libcsdr.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 #include "realpart.hpp"
+#include "fmv.h"
 
 using namespace Csdr;
 
-void Realpart::process(complex<float>* input, float* output, size_t size) {
-    for (size_t i = 0; i < size; i++) {
-        output[i] = input[i].i();
+namespace {
+
+CSDR_TARGET_CLONES
+static void realpartKernel(const float* __restrict inReIm, float* __restrict output, size_t size) {
+    for (size_t i = 0; i < size; ++i) {
+        output[i] = inReIm[2 * i];
     }
+}
+
+} // namespace
+
+void Realpart::process(complex<float>* input, float* output, size_t size) {
+    realpartKernel(reinterpret_cast<const float*>(input), output, size);
 }

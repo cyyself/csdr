@@ -31,40 +31,71 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
 #include "fmdemod.hpp"
+#include "fmv.h"
 
 #include <algorithm>
+#include <cmath>
 
 using namespace Csdr;
 
-void FmDemod::process(complex<float>* input, float* output, size_t work_size) {
-    float phase, dphase;
-    for (size_t i = 0; i < work_size; i++) {
-        phase = std::arg(input[i]);
-        dphase = phase - last_phase;
-        while (dphase < -M_PI) dphase += 2 * M_PI;
-        while (dphase > M_PI) dphase -= 2 * M_PI;
-        output[i] = dphase / M_PI;
-        last_phase = phase;
+namespace {
+
+CSDR_TARGET_CLONES
+static void fmDemodKernel(const float* __restrict inReIm, float* __restrict output, size_t workSize, float& lastPhaseRef) {
+    constexpr float kPi = (float)M_PI;
+    constexpr float kTwoPi = (float)(2.0 * M_PI);
+    constexpr float kInvPi = (float)(1.0 / M_PI);
+
+    float prev = lastPhaseRef;
+    while (prev < -kPi) prev += kTwoPi;
+    while (prev > kPi) prev -= kTwoPi;
+
+    for (size_t i = 0; i < workSize; ++i) {
+        float phase = std::atan2(inReIm[2 * i + 1], inReIm[2 * i + 0]);
+        float dphase = phase - prev;
+        if (dphase < -kPi) dphase += kTwoPi;
+        if (dphase > kPi) dphase -= kTwoPi;
+        output[i] = dphase * kInvPi;
+        prev = phase;
     }
+    lastPhaseRef = prev;
+}
+
+CSDR_TARGET_CLONES
+static void bcFmDemodKernel(const float* __restrict inReIm, float* __restrict output, size_t workSize, float& lastPhaseRef, float& dcLevelRef, float dcAlpha) {
+    constexpr float kPi = (float)M_PI;
+    constexpr float kTwoPi = (float)(2.0 * M_PI);
+    constexpr float kInvPi = (float)(1.0 / M_PI);
+
+    float prev = lastPhaseRef;
+    while (prev < -kPi) prev += kTwoPi;
+    while (prev > kPi) prev -= kTwoPi;
+
+    float dc = dcLevelRef;
+    const float oneMinusAlpha = 1.0f - dcAlpha;
+
+    for (size_t i = 0; i < workSize; ++i) {
+        float phase = std::atan2(inReIm[2 * i + 1], inReIm[2 * i + 0]);
+        float dphase = phase - prev;
+        if (dphase < -kPi) dphase += kTwoPi;
+        if (dphase > kPi) dphase -= kTwoPi;
+        float sample = dphase * kInvPi;
+        dc = oneMinusAlpha * dc + dcAlpha * sample;
+        output[i] = sample - dc;
+        prev = phase;
+    }
+    lastPhaseRef = prev;
+    dcLevelRef = dc;
+}
+
+} // namespace
+
+void FmDemod::process(complex<float>* input, float* output, size_t work_size) {
+    if (work_size == 0) return;
+    fmDemodKernel(reinterpret_cast<const float*>(input), output, work_size, last_phase);
 }
 
 void BCFmDemod::process(complex<float>* input, float* output, size_t work_size) {
-    double phase, dphase;
-    for (size_t i = 0; i < work_size; i++) {
-        phase = std::arg(input[i]);
-        dphase = phase - last_phase;
-        
-        // Unwrap phase
-        while (dphase < -M_PI) dphase += 2 * M_PI;
-        while (dphase > M_PI) dphase -= 2 * M_PI;
-        
-        // Convert to audio
-        double sample = dphase / M_PI;
-        
-        // Remove DC component
-        dc_level = (1.0f - dc_alpha) * dc_level + dc_alpha * sample;
-        output[i] = sample - dc_level;
-        
-        last_phase = phase;
-    }
+    if (work_size == 0) return;
+    bcFmDemodKernel(reinterpret_cast<const float*>(input), output, work_size, last_phase, dc_level, dc_alpha);
 }

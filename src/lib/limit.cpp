@@ -1,4 +1,3 @@
-
 /*
 Copyright (c) 2021 Jakob Ketterl <jakob.ketterl@gmx.de>
 Copyright (c) 2026 Marat Fayzullin <luarvique@gmail.com>
@@ -20,16 +19,35 @@ along with libcsdr.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 #include "limit.hpp"
+#include "fmv.h"
+#include <algorithm>
 #include <cmath>
+#include <type_traits>
 
 using namespace Csdr;
+
+namespace {
+
+CSDR_TARGET_CLONES
+static void limitFloatKernel(const float* __restrict in, float* __restrict out, size_t n, float maxAmp) {
+    const float minAmp = -maxAmp;
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = std::min(maxAmp, std::max(minAmp, in[i]));
+    }
+}
+
+} // namespace
 
 template <typename T>
 Limit<T>::Limit(float maxAmplitude): maxAmplitude(maxAmplitude) {}
 
 template <typename T>
 void Limit<T>::process(T *input, T *output, size_t size) {
-    for (size_t i = 0; i < size; i++)  output[i] = limit(input[i]);
+    if (std::is_same<T, float>::value) {
+        limitFloatKernel(reinterpret_cast<const float*>(input), reinterpret_cast<float*>(output), size, maxAmplitude);
+    } else {
+        limitFloatKernel(reinterpret_cast<const float*>(input), reinterpret_cast<float*>(output), size * 2, maxAmplitude);
+    }
 }
 
 template <>

@@ -18,6 +18,7 @@ along with libcsdr.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 #include "firdecimate.hpp"
+#include "fir_internal.hpp"
 
 using namespace Csdr;
 
@@ -44,12 +45,27 @@ void FirDecimate::process() {
     // if this condition is not met, the calculation below produces impossible results due to negative numbers
     if (available < lpLen) return;
 
-    size_t samples = std::min((available - lpLen) / decimation, writeable);
 
+    size_t samples = std::min((available - lpLen) / decimation, writeable);
+    if (samples == 0) return;
+
+    complex<float>* input = reader->getReadPointer();
     complex<float>* output = writer->getWritePointer();
-    SparseView<complex<float>> sparseView = lowpass->sparse(reader->getReadPointer());
-    for (size_t i = 0; i < samples; i++) {
-        output[i] = sparseView[i * decimation];
+    FirInternal::TapEntry entry;
+    if (FirInternal::lookupFilter(lowpass, entry) && entry.kind == FirInternal::TapKind::REAL_COMPLEX) {
+        FirInternal::firProcessRealComplex(
+            input,
+            static_cast<const float*>(entry.taps),
+            entry.length,
+            decimation,
+            output,
+            samples
+        );
+    } else {
+        SparseView<complex<float>> sparseView = lowpass->sparse(input);
+        for (size_t i = 0; i < samples; i++) {
+            output[i] = sparseView[i * decimation];
+        }
     }
     reader->advance(samples * decimation);
     writer->advance(samples);

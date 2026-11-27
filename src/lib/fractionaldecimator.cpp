@@ -30,9 +30,101 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
 #include "fractionaldecimator.hpp"
+#include "fir_internal.hpp"
+#include "fmv.h"
 #include <cmath>
+#include <type_traits>
+#include <vector>
 
 using namespace Csdr;
+
+namespace {
+
+CSDR_TARGET_CLONES
+static void interpBlockComplex(
+    const complex<float>* __restrict input,
+    int inputBaseIndex,
+    complex<float>* __restrict output,
+    const float* __restrict inv_denom,
+    float* __restrict coeffs_buf,
+    unsigned int num_poly_points,
+    int xifirst,
+    double& where,
+    double rate,
+    size_t limit,
+    int& out_count,
+    int& last_index
+) {
+    int oi = 0;
+    int index_high, index = 0;
+    while ((index_high = (int)std::ceil(where)) < (int)limit) {
+        index = index_high - 1;
+        float xwhere = (float)(where - index);
+        coeffs_buf[0] = 1.0f;
+        for (unsigned int i = 1; i < num_poly_points; i++) {
+            coeffs_buf[i] = coeffs_buf[i - 1] * (xwhere - (float)(xifirst + (int)i - 1));
+        }
+        float suffix = 1.0f;
+        for (int i = (int)num_poly_points - 1; i >= 0; i--) {
+            coeffs_buf[i] = (coeffs_buf[i] * suffix) * inv_denom[i];
+            suffix *= (xwhere - (float)(xifirst + i));
+        }
+        float re = 0.0f, im = 0.0f;
+        const complex<float>* p = input + (index - inputBaseIndex);
+        for (unsigned int i = 0; i < num_poly_points; i++) {
+            float c = coeffs_buf[i];
+            re += c * p[i].i();
+            im += c * p[i].q();
+        }
+        output[oi++] = complex<float>(re, im);
+        where += rate;
+    }
+    out_count = oi;
+    last_index = index;
+}
+
+CSDR_TARGET_CLONES
+static void interpBlockFloat(
+    const float* __restrict input,
+    int inputBaseIndex,
+    float* __restrict output,
+    const float* __restrict inv_denom,
+    float* __restrict coeffs_buf,
+    unsigned int num_poly_points,
+    int xifirst,
+    double& where,
+    double rate,
+    size_t limit,
+    int& out_count,
+    int& last_index
+) {
+    int oi = 0;
+    int index_high, index = 0;
+    while ((index_high = (int)std::ceil(where)) < (int)limit) {
+        index = index_high - 1;
+        float xwhere = (float)(where - index);
+        coeffs_buf[0] = 1.0f;
+        for (unsigned int i = 1; i < num_poly_points; i++) {
+            coeffs_buf[i] = coeffs_buf[i - 1] * (xwhere - (float)(xifirst + (int)i - 1));
+        }
+        float suffix = 1.0f;
+        for (int i = (int)num_poly_points - 1; i >= 0; i--) {
+            coeffs_buf[i] = (coeffs_buf[i] * suffix) * inv_denom[i];
+            suffix *= (xwhere - (float)(xifirst + i));
+        }
+        float acc = 0.0f;
+        const float* p = input + (index - inputBaseIndex);
+        for (unsigned int i = 0; i < num_poly_points; i++) {
+            acc += coeffs_buf[i] * p[i];
+        }
+        output[oi++] = acc;
+        where += rate;
+    }
+    out_count = oi;
+    last_index = index;
+}
+
+} // namespace
 
 template <typename T>
 FractionalDecimator<T>::FractionalDecimator(float rate, unsigned int num_poly_points, FirFilter<T, float> *filter):
@@ -44,13 +136,13 @@ FractionalDecimator<T>::FractionalDecimator(float rate, unsigned int num_poly_po
     rate(rate),
     filter(filter)
 {
-    int id = 0; //index in poly_precalc_denomiator
+    int id = 0;
     for (int xi = xifirst; xi <= xilast; xi++) {
-        poly_precalc_denomiator[id] = 1.0f;
+        float denom = 1.0f;
         for(int xj = xifirst; xj <= xilast; xj++) {
-            //poly_precalc_denomiator could be integer as well. But that would later add a necessary conversion.
-            if (xi != xj) poly_precalc_denomiator[id] *= (xi - xj);
+            if (xi != xj) denom *= (xi - xj);
         }
+        poly_precalc_denomiator[id] = 1.0f / denom;
         id++;
     }
 
@@ -74,38 +166,111 @@ bool FractionalDecimator<T>::canProcess() {
 template <typename T>
 void FractionalDecimator<T>::process() {
     std::lock_guard<std::mutex> lock(this->processMutex);
-    //This routine can handle floating point decimation rates.
-    //It applies polynomial interpolation to samples that are taken into consideration from a pre-filtered input.
-    //The pre-filter can be switched off by applying filter = nullptr.
-    int oi = 0; //output index
-    int index_high, index;
+    int oi = 0;
+    int index_high, index = 0;
     size_t size = std::min(this->reader->available(), (size_t) std::ceil(this->writer->writeable() / rate));
     size_t filterLen = filter != nullptr ? filter->getOverhead() : 0;
+    if (size <= num_poly_points + filterLen) return;
+
+    size_t limit = size - num_poly_points - filterLen;
+    int firstCeil = (int)std::ceil(where);
+    if (firstCeil >= (int)limit) return;
+
     T* input = this->reader->getReadPointer();
     T* output = this->writer->getWritePointer();
-    //we optimize to calculate ceil(where) only once every iteration, so we do it here:
+
+    if (filter == nullptr) {
+        if (std::is_same<T, complex<float>>::value) {
+            interpBlockComplex(
+                reinterpret_cast<const complex<float>*>(input), 0,
+                reinterpret_cast<complex<float>*>(output),
+                poly_precalc_denomiator, coeffs_buf, num_poly_points, xifirst,
+                where, rate, limit, oi, index
+            );
+        } else {
+            interpBlockFloat(
+                reinterpret_cast<const float*>(input), 0,
+                reinterpret_cast<float*>(output),
+                poly_precalc_denomiator, coeffs_buf, num_poly_points, xifirst,
+                where, rate, limit, oi, index
+            );
+        }
+        int input_processed = index + xifirst;
+        where -= input_processed;
+        this->reader->advance(input_processed);
+        this->writer->advance(oi);
+        return;
+    }
+
+    // When pre-filtering is enabled and rate < num_poly_points, pre-evaluate the FIR filter once across
+    // the active input window instead of re-evaluating overlapping polynomial points up to num_poly_points times.
+    FirInternal::TapEntry tapEntry;
+    int firstIdx = firstCeil - 1;
+    if (firstIdx >= 0 && rate < (float)num_poly_points && FirInternal::lookupFilter(filter, tapEntry)) {
+        size_t spanLen = (limit - 1 - (size_t)firstIdx) + num_poly_points;
+        if (std::is_same<T, complex<float>>::value && tapEntry.kind == FirInternal::TapKind::REAL_COMPLEX) {
+            thread_local std::vector<complex<float>> tlFilteredComplex;
+            if (tlFilteredComplex.size() < spanLen) tlFilteredComplex.resize(spanLen);
+            FirInternal::firProcessRealComplex(
+                reinterpret_cast<const complex<float>*>(input) + firstIdx,
+                static_cast<const float*>(tapEntry.taps),
+                tapEntry.length,
+                1u,
+                tlFilteredComplex.data(),
+                spanLen
+            );
+            interpBlockComplex(
+                tlFilteredComplex.data(), firstIdx,
+                reinterpret_cast<complex<float>*>(output),
+                poly_precalc_denomiator, coeffs_buf, num_poly_points, xifirst,
+                where, rate, limit, oi, index
+            );
+            int input_processed = index + xifirst;
+            where -= input_processed;
+            this->reader->advance(input_processed);
+            this->writer->advance(oi);
+            return;
+        } else if (std::is_same<T, float>::value && tapEntry.kind == FirInternal::TapKind::REAL_FLOAT) {
+            thread_local std::vector<float> tlFilteredFloat;
+            if (tlFilteredFloat.size() < spanLen) tlFilteredFloat.resize(spanLen);
+            FirInternal::firProcessRealFloat(
+                reinterpret_cast<const float*>(input) + firstIdx,
+                static_cast<const float*>(tapEntry.taps),
+                tapEntry.length,
+                1u,
+                tlFilteredFloat.data(),
+                spanLen
+            );
+            interpBlockFloat(
+                tlFilteredFloat.data(), firstIdx,
+                reinterpret_cast<float*>(output),
+                poly_precalc_denomiator, coeffs_buf, num_poly_points, xifirst,
+                where, rate, limit, oi, index
+            );
+            int input_processed = index + xifirst;
+            where -= input_processed;
+            this->reader->advance(input_processed);
+            this->writer->advance(oi);
+            return;
+        }
+    }
+
     while ((index_high = std::ceil(where)) + num_poly_points + filterLen < size) {
-        // num_poly_points above is theoretically more than we could have here, but this makes the spectrum look good
         index = index_high - 1;
-        int id = 0;
         float xwhere = (float) (where - index);
-        for (int xi = xifirst; xi <= xilast; xi++) {
-            coeffs_buf[id] = 1.0f;
-            for (int xj = xifirst; xj <= xilast; xj++) {
-                if (xi != xj) coeffs_buf[id] *= (xwhere - xj);
-            }
-            id++;
+        coeffs_buf[0] = 1.0f;
+        for (unsigned int i = 1; i < num_poly_points; i++) {
+            coeffs_buf[i] = coeffs_buf[i - 1] * (xwhere - (float)(xifirst + (int)i - 1));
+        }
+        float suffix = 1.0f;
+        for (int i = (int)num_poly_points - 1; i >= 0; i--) {
+            coeffs_buf[i] = (coeffs_buf[i] * suffix) * poly_precalc_denomiator[i];
+            suffix *= (xwhere - (float)(xifirst + i));
         }
         T acc = 0;
-        if (filter != nullptr) {
-            for (int i = 0; i < num_poly_points; i++) {
-                SparseView<T> sparse = filter->sparse(input);
-                acc += (coeffs_buf[i] / poly_precalc_denomiator[i]) * sparse[index + i];
-            }
-        } else {
-            for (int i = 0; i < num_poly_points; i++) {
-                acc += (coeffs_buf[i] / poly_precalc_denomiator[i]) * input[index + i];
-            }
+        SparseView<T> sparse = filter->sparse(input);
+        for (unsigned int i = 0; i < num_poly_points; i++) {
+            acc += coeffs_buf[i] * sparse[index + i];
         }
         output[oi++] = acc;
         where += rate;
