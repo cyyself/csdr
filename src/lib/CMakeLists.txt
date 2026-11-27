@@ -81,7 +81,7 @@ target_link_libraries(csdr++ ${FFTW3_LIBRARIES} ${CMAKE_THREAD_LIBS_INIT} ${SAMP
 target_compile_definitions(csdr++ PRIVATE "-D_GNU_SOURCE")
 
 if (HAS_IFUNC)
-    target_compile_definitions(csdr++ PUBLIC "-DCSDR_FMV")
+    target_compile_definitions(csdr++ PUBLIC "-DCSDR_FMV" "-DCSDR_FMV_MODE=${CSDR_FMV_MODE}")
 endif()
 
 install(TARGETS csdr++

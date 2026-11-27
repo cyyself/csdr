@@ -18,12 +18,19 @@ along with libcsdr.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 #ifndef FMV_H
+#define FMV_H
 
 #ifdef CSDR_FMV
 #if defined(__has_attribute)
 #if __has_attribute(target_clones)
-#if defined(__x86_64)
+#if defined(__x86_64) || defined(__x86_64__)
+#if defined(CSDR_FMV_MODE) && CSDR_FMV_MODE == 2
+#define CSDR_TARGET_CLONES __attribute__((target_clones("arch=x86-64-v3","avx","sse4.2","sse3","sse2","default")))
+#elif defined(CSDR_FMV_MODE) && CSDR_FMV_MODE == 3
 #define CSDR_TARGET_CLONES __attribute__((target_clones("avx","sse4.2","sse3","sse2","default")))
+#else
+#define CSDR_TARGET_CLONES __attribute__((target_clones("avx2,fma","avx","sse4.2","sse3","sse2","default")))
+#endif
 #endif
 #endif
 #endif
