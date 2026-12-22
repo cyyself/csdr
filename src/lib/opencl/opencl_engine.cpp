@@ -52,8 +52,15 @@ void shift_kernel(
     ulong ph = phase0 + (ulong)(idx + step_offset) * step;
     int phase_hi = (int)(ph >> 32);
     float angle = (float)phase_hi * 1.46291807926715968105e-9f;
+#ifdef CSDR_PRECISE_SHIFT
     float c;
     float s = sincos(angle, &c);
+#else
+    // Hardware sin/cos: angle is already reduced to [-pi, pi) by the fixed-point phase, where the native
+    // instructions are accurate to ~1e-6 (spurs far below a 12-bit ADC's noise floor) and ~1.7x faster.
+    float s = native_sin(angle);
+    float c = native_cos(angle);
+#endif
 
     float2 x = in_data[(in_offset + idx) & in_mask];
     out_data[(out_offset + idx) & out_mask] = (float2)(c * x.x - s * x.y, s * x.x + c * x.y);
@@ -160,6 +167,125 @@ void fir_decimate_reduce_kernel(
         if (m0 + 1u < out_count) out_data[(out_offset + m0 + 1u) & out_mask] = s_sum1[0] + s_sum1[1];
         if (m0 + 2u < out_count) out_data[(out_offset + m0 + 2u) & out_mask] = s_sum2[0] + s_sum2[1];
         if (m0 + 3u < out_count) out_data[(out_offset + m0 + 3u) & out_mask] = s_sum3[0] + s_sum3[1];
+    }
+}
+
+// Polyphase tiled decimating FIR (real taps, complex data) for long filters; replaces fir_decimate_reduce_kernel
+// when Q = ceil(taps_len / decimation) <= POLY_QMAX. Same taps and math, ~1.5-5x faster on long OpenWebRX filters:
+//   y[m] = sum_t h[t] x[m*D + t],  t = q*D + r  ->  y[m] = sum_r sum_q h[q*D + r] * x[(m+q)*D + r]
+// Work-group = 32 column lanes (s) x 8 output groups (g) = 256 threads, tile = 32 consecutive outputs.
+// For each 32-column chunk of r, the (32+Q-1) x 32 input tile and Q x 32 tap tile are staged in local memory,
+// so each input/tap is fetched from global memory once per 32 outputs (the reduce kernel: once per 1-4 outputs).
+// Thread (g, s) owns column r0+s and outputs 4g..4g+3; the 4 x values slide along q (register blocking: every
+// local read feeds 4 MACs). The next chunk's global loads are issued before computing the current chunk.
+// The 32 lane partials per output are summed in local memory at the end (aliasing the x tile).
+#define POLY_S 32
+#define POLY_G 8
+#define POLY_R 4
+#define POLY_M (POLY_G * POLY_R)
+#define POLY_QMAX 32
+#define POLY_ROWS 65
+#define POLY_NT (POLY_S * POLY_G)
+#define POLY_XL ((POLY_ROWS * POLY_S + POLY_NT - 1) / POLY_NT)
+#define POLY_HL ((POLY_QMAX * POLY_S + POLY_NT - 1) / POLY_NT)
+
+__kernel __attribute__((reqd_work_group_size(POLY_NT, 1, 1)))
+void fir_decimate_poly_kernel(
+    __global const float2* restrict in_data,
+    __global const float* restrict taps,
+    __global float2* restrict out_data,
+    uint out_count,
+    uint decimation,
+    uint taps_len,
+    uint in_offset,
+    uint in_mask,
+    uint out_offset,
+    uint out_mask
+) {
+    __local float2 xs[POLY_S * POLY_ROWS];
+    __local float hs[POLY_QMAX * POLY_S];
+
+    const uint lid = get_local_id(0);
+    const uint s = lid % POLY_S;
+    const uint g = lid / POLY_S;
+    const uint m0 = get_group_id(0) * POLY_M;
+    if (m0 >= out_count) return;
+    const uint D = decimation;
+    const uint L = taps_len;
+    const uint nOut = min((uint)POLY_M, out_count - m0);
+    const uint Q = (L + D - 1u) / D;
+    const uint rows = nOut + Q - 1u;
+    const uint base = in_offset + m0 * D;
+
+    float2 xv[POLY_XL];
+    float hv[POLY_HL];
+    #pragma unroll
+    for (uint k = 0; k < POLY_XL; ++k) {
+        const uint idx = lid + k * POLY_NT; const uint j = idx / POLY_S; const uint c = idx % POLY_S;
+        xv[k] = (j < rows && c < D) ? in_data[(base + j * D + c) & in_mask] : (float2)(0.0f, 0.0f);
+    }
+    #pragma unroll
+    for (uint k = 0; k < POLY_HL; ++k) {
+        const uint idx = lid + k * POLY_NT; const uint q = idx / POLY_S; const uint c = idx % POLY_S; const uint t = q * D + c;
+        hv[k] = (q < Q && c < D && t < L) ? taps[t] : 0.0f;
+    }
+
+    float2 a0 = (float2)(0.0f), a1 = (float2)(0.0f), a2 = (float2)(0.0f), a3 = (float2)(0.0f);
+    for (uint r0 = 0; r0 < D; r0 += POLY_S) {
+        #pragma unroll
+        for (uint k = 0; k < POLY_XL; ++k) {
+            const uint idx = lid + k * POLY_NT;
+            if (idx < POLY_ROWS * POLY_S) xs[(idx % POLY_S) * POLY_ROWS + idx / POLY_S] = xv[k];
+        }
+        #pragma unroll
+        for (uint k = 0; k < POLY_HL; ++k) {
+            const uint idx = lid + k * POLY_NT;
+            if (idx < POLY_QMAX * POLY_S) hs[idx] = hv[k];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        const uint r1 = r0 + POLY_S;
+        if (r1 < D) {
+            #pragma unroll
+            for (uint k = 0; k < POLY_XL; ++k) {
+                const uint idx = lid + k * POLY_NT; const uint j = idx / POLY_S; const uint c = idx % POLY_S;
+                xv[k] = (j < rows && r1 + c < D) ? in_data[(base + j * D + r1 + c) & in_mask] : (float2)(0.0f, 0.0f);
+            }
+            #pragma unroll
+            for (uint k = 0; k < POLY_HL; ++k) {
+                const uint idx = lid + k * POLY_NT; const uint q = idx / POLY_S; const uint c = idx % POLY_S; const uint t = q * D + r1 + c;
+                hv[k] = (q < Q && r1 + c < D && t < L) ? taps[t] : 0.0f;
+            }
+        }
+
+        __local const float2* xc = xs + s * POLY_ROWS + g * POLY_R;
+        __local const float* hc = hs + s;
+        float2 x0 = xc[0], x1 = xc[1], x2 = xc[2];
+        for (uint q = 0; q < Q; ++q) {
+            const float2 x3 = xc[q + 3];
+            const float h = hc[q * POLY_S];
+            const float2 hh = (float2)(h, h);
+            a0 = mad(x0, hh, a0);
+            a1 = mad(x1, hh, a1);
+            a2 = mad(x2, hh, a2);
+            a3 = mad(x3, hh, a3);
+            x0 = x1; x1 = x2; x2 = x3;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    __local float2* red = xs;
+    const uint o = g * POLY_R;
+    red[s * POLY_M + o + 0] = a0;
+    red[s * POLY_M + o + 1] = a1;
+    red[s * POLY_M + o + 2] = a2;
+    red[s * POLY_M + o + 3] = a3;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < nOut) {
+        float2 sum = (float2)(0.0f, 0.0f);
+        #pragma unroll 8
+        for (uint k = 0; k < POLY_S; ++k) sum += red[k * POLY_M + lid];
+        out_data[(out_offset + m0 + lid) & out_mask] = sum;
     }
 }
 
@@ -633,7 +759,8 @@ enum class PipeId {
     FIR_COMPLEX_REDUCE = 3,
     FIR_COMPLEX_MANY = 4,
     FIR_FLOAT = 5,
-    CONVERT = 6
+    CONVERT = 6,
+    FIR_POLY = 7
 };
 
 struct DispatchJob {
@@ -712,6 +839,8 @@ struct ClDispatchTable {
     cl_int (CL_API_CALL* EnqueueNDRangeKernel)(cl_command_queue, cl_kernel, cl_uint, const size_t*, const size_t*, const size_t*, cl_uint, const cl_event*, cl_event*) = nullptr;
     cl_int (CL_API_CALL* Flush)(cl_command_queue) = nullptr;
     cl_int (CL_API_CALL* Finish)(cl_command_queue) = nullptr;
+    cl_int (CL_API_CALL* GetEventProfilingInfo)(cl_event, cl_profiling_info, size_t, void*, size_t*) = nullptr;
+    cl_int (CL_API_CALL* ReleaseEvent)(cl_event) = nullptr;
 
     bool load(bool debugLog) {
         if (!std::getenv("RUSTICL_ENABLE")) {
@@ -761,6 +890,8 @@ struct ClDispatchTable {
         CSDR_LOAD_CL(EnqueueNDRangeKernel);
         CSDR_LOAD_CL(Flush);
         CSDR_LOAD_CL(Finish);
+        CSDR_LOAD_CL(GetEventProfilingInfo);
+        CSDR_LOAD_CL(ReleaseEvent);
 #undef CSDR_LOAD_CL
         return true;
     }
@@ -792,6 +923,7 @@ public:
     cl_kernel kernFirComplexMany = nullptr;
     cl_kernel kernFirComplexReduce = nullptr;
     cl_kernel kernFirFloat = nullptr;
+    cl_kernel kernFirPoly = nullptr;
     cl_kernel kernConvert = nullptr;
 
     cl_kernel kernShiftCpu = nullptr;
@@ -804,6 +936,55 @@ public:
     cl_mem arenaPinBuf = nullptr;
     void* arenaPinPtr = nullptr;
     size_t arenaCapBytes = 0;
+
+    // Optional GPU profiling (CSDR_OPENCL_PROFILE=1): per-pipe GPU time from CL events, printed every 10 s.
+    enum ProfCat { PC_SHIFT = 0, PC_FIR_REDUCE, PC_FIR_MANY, PC_FIRC_REDUCE, PC_FIRC_MANY, PC_FIR_FLOAT, PC_CONVERT,
+                   PC_FIR_POLY, PC_UPLOAD, PC_READBACK, PC_READ_BUF, PC_COUNT };
+    struct ProfStat { uint64_t jobs = 0, items = 0, gpuNs = 0, taps = 0, bytes = 0; };
+    bool profile = false;
+    ProfStat prof[PC_COUNT];
+    uint64_t profBatches = 0, profBatchJobs = 0, profWallNs = 0;
+    uint64_t profPhaseNs[4] = {0, 0, 0, 0};   // enqueue uploads, enqueue kernels, wait for GPU, memcpy out
+    std::chrono::steady_clock::time_point profLast = std::chrono::steady_clock::now();
+
+    void profAccount(std::vector<std::pair<int, cl_event>>& evs) {
+        for (auto& e : evs) {
+            cl_ulong s = 0, t = 0;
+            if (e.second && cl.GetEventProfilingInfo(e.second, CL_PROFILING_COMMAND_START, sizeof(s), &s, nullptr) == CL_SUCCESS &&
+                cl.GetEventProfilingInfo(e.second, CL_PROFILING_COMMAND_END, sizeof(t), &t, nullptr) == CL_SUCCESS && t > s) {
+                prof[e.first].gpuNs += (t - s);
+            }
+            if (e.second) cl.ReleaseEvent(e.second);
+        }
+        evs.clear();
+    }
+
+    void profReport() {
+        auto now = std::chrono::steady_clock::now();
+        double secs = std::chrono::duration<double>(now - profLast).count();
+        if (secs < 10.0) return;
+        static const char* names[PC_COUNT] = {"shift", "fir_reduce", "fir_many", "firc_reduce", "firc_many", "fir_float",
+                                              "convert", "fir_poly", "upload", "readback", "read_buf"};
+        double gpuTotal = 0;
+        for (int i = 0; i < PC_COUNT; i++) gpuTotal += prof[i].gpuNs;
+        std::fprintf(stderr, "[csdr-opencl] profile %.1fs: GPU %.1f%% | batches %.0f/s avg %.1f jobs | host wall in batches %.1f%%\n",
+                     secs, gpuTotal / 1e9 / secs * 100.0, profBatches / secs,
+                     profBatches ? (double)profBatchJobs / profBatches : 0.0, profWallNs / 1e9 / secs * 100.0);
+        std::fprintf(stderr, "[csdr-opencl]   phases (%% of wall): enqueue-uploads %.1f  enqueue-kernels %.1f  wait-gpu %.1f  memcpy-out %.1f\n",
+                     profPhaseNs[0] / 1e9 / secs * 100.0, profPhaseNs[1] / 1e9 / secs * 100.0,
+                     profPhaseNs[2] / 1e9 / secs * 100.0, profPhaseNs[3] / 1e9 / secs * 100.0);
+        for (auto& v : profPhaseNs) v = 0;
+        for (int i = 0; i < PC_COUNT; i++) {
+            const ProfStat& p = prof[i];
+            if (!p.jobs) continue;
+            std::fprintf(stderr, "[csdr-opencl]   %-11s %7.0f jobs/s  %8.0f items/job  taps %6.0f  %7.1f MB/s  GPU %5.1f%%  (%.1f us/job)\n",
+                         names[i], p.jobs / secs, (double)p.items / p.jobs, p.taps ? (double)p.taps / p.jobs : 0.0,
+                         p.bytes / secs / 1e6, p.gpuNs / 1e9 / secs * 100.0, p.gpuNs / 1e3 / p.jobs);
+        }
+        for (auto& p : prof) p = ProfStat();
+        profBatches = profBatchJobs = profWallNs = 0;
+        profLast = now;
+    }
 
     std::mutex jobMtx;
     std::condition_variable jobCv;
@@ -824,6 +1005,8 @@ public:
         const char* dbg = std::getenv("CSDR_OPENCL_DEBUG");
         if (!dbg) dbg = std::getenv("CSDR_OCL_DEBUG");
         debugLog = (dbg && std::strcmp(dbg, "1") == 0);
+        const char* prf = std::getenv("CSDR_OPENCL_PROFILE");
+        profile = (prf && std::strcmp(prf, "1") == 0);
 
         const char* dis = std::getenv("CSDR_OPENCL_DISABLE");
         if (!dis) dis = std::getenv("CSDR_OCL_DISABLE");
@@ -964,7 +1147,11 @@ private:
     }
 
     bool loadOrBuildProgram(const std::string& platName, const std::string& devName) {
-        const char* buildOpts = "-cl-mad-enable -cl-no-signed-zeros";
+        // CSDR_OPENCL_PRECISE_SHIFT=1 restores the full-precision sincos() in shift_kernel (default: native_sin/cos)
+        const char* preciseEnv = std::getenv("CSDR_OPENCL_PRECISE_SHIFT");
+        const bool preciseShift = preciseEnv && std::strcmp(preciseEnv, "1") == 0;
+        const char* buildOpts = preciseShift ? "-cl-mad-enable -cl-no-signed-zeros -DCSDR_PRECISE_SHIFT"
+                                             : "-cl-mad-enable -cl-no-signed-zeros";
         uint64_t h = fnv1a64(platName.data(), platName.size());
         h = fnv1a64(devName.data(), devName.size(), h);
         h = fnv1a64(buildOpts, std::strlen(buildOpts), h);
@@ -1124,7 +1311,7 @@ private:
         context = cl.CreateContext(nullptr, 1, &device, nullptr, nullptr, &err);
         if (err != CL_SUCCESS || !context) return false;
 
-        queue = cl.CreateCommandQueue(context, device, 0, &err);
+        queue = cl.CreateCommandQueue(context, device, profile ? CL_QUEUE_PROFILING_ENABLE : 0, &err);
         if (err != CL_SUCCESS || !queue) return false;
 
         if (!loadOrBuildProgram(chosenPlatName, chosenDevName)) return false;
@@ -1141,6 +1328,7 @@ private:
         if (!mkKern("fir_complex_many_kernel", kernFirComplexMany)) return false;
         if (!mkKern("fir_complex_reduce_kernel", kernFirComplexReduce)) return false;
         if (!mkKern("fir_float_kernel", kernFirFloat)) return false;
+        if (!mkKern("fir_decimate_poly_kernel", kernFirPoly)) return false;
         if (!mkKern("convert_kernel", kernConvert)) return false;
         if (!mkKern("shift_cpu_kernel", kernShiftCpu)) return false;
         if (!mkKern("fir_decimate_cpu_kernel", kernFirDecCpu)) return false;
@@ -1169,6 +1357,7 @@ private:
         if (kernShiftCpu && cl.ReleaseKernel) cl.ReleaseKernel(kernShiftCpu);
         if (kernConvert && cl.ReleaseKernel) cl.ReleaseKernel(kernConvert);
         if (kernFirFloat && cl.ReleaseKernel) cl.ReleaseKernel(kernFirFloat);
+        if (kernFirPoly && cl.ReleaseKernel) cl.ReleaseKernel(kernFirPoly);
         if (kernFirComplexReduce && cl.ReleaseKernel) cl.ReleaseKernel(kernFirComplexReduce);
         if (kernFirComplexMany && cl.ReleaseKernel) cl.ReleaseKernel(kernFirComplexMany);
         if (kernFirReduce && cl.ReleaseKernel) cl.ReleaseKernel(kernFirReduce);
@@ -1186,6 +1375,14 @@ private:
         uploads.reserve(16);
         std::vector<DispatchJob*> batch;
         batch.reserve(64);
+        std::vector<std::pair<int, cl_event>> profEvents;
+        profEvents.reserve(512);
+        // returns an event slot for an enqueue when profiling, else nullptr
+        auto pev = [&](int cat) -> cl_event* {
+            if (!profile) return nullptr;
+            profEvents.emplace_back(cat, nullptr);
+            return &profEvents.back().second;
+        };
 
         while (true) {
             uploads.clear();
@@ -1212,6 +1409,21 @@ private:
                 pendingJobs.erase(pendingJobs.begin(), pendingJobs.begin() + take);
                 batchInFlight = true;
             }
+            auto profBatchStart = std::chrono::steady_clock::now();
+            if (profile) {
+                profBatches++;
+                profBatchJobs += batch.size();
+                for (DispatchJob* j : batch) {
+                    int cat = (j->kind == JobKind::READ_BUF) ? PC_READ_BUF : (int)j->pipe;
+                    prof[cat].jobs++;
+                    prof[cat].items += (j->kind == JobKind::READ_BUF) ? j->xferBytes / 8 : j->count;
+                    prof[cat].taps += j->tapsLen;
+                    if (j->preWriteBytes) { prof[PC_UPLOAD].jobs++; prof[PC_UPLOAD].bytes += j->preWriteBytes; }
+                    if (j->arenaCopyBytes) prof[PC_READBACK].bytes += j->arenaCopyBytes;
+                    if (j->kind == JobKind::READ_BUF) prof[PC_READ_BUF].bytes += j->xferBytes;
+                }
+                for (const PendingUpload& u : uploads) { prof[PC_UPLOAD].jobs++; prof[PC_UPLOAD].bytes += u.bytes; }
+            }
 
             // Calculate total Batched Output Arena space needed for all host-readback jobs in this batch
             size_t totalArenaBytes = 0;
@@ -1235,18 +1447,19 @@ private:
             // 1. Enqueue all ringbuffer & tap uploads back-to-back at the head of the batch
             if (allOk && !isCpuDevice) {
                 for (const PendingUpload& u : uploads) {
-                    if (cl.EnqueueWriteBuffer(queue, u.dstBuf, CL_FALSE, u.dstOffset, u.bytes, u.srcHost, 0, nullptr, nullptr) != CL_SUCCESS) {
+                    if (cl.EnqueueWriteBuffer(queue, u.dstBuf, CL_FALSE, u.dstOffset, u.bytes, u.srcHost, 0, nullptr, pev(PC_UPLOAD)) != CL_SUCCESS) {
                         allOk = false;
                     }
                 }
                 for (DispatchJob* j : batch) {
                     if (j->preWriteBuf && j->preWriteBytes > 0) {
-                        if (cl.EnqueueWriteBuffer(queue, j->preWriteBuf, CL_FALSE, j->preWriteOffset, j->preWriteBytes, j->preWriteHost, 0, nullptr, nullptr) != CL_SUCCESS) {
+                        if (cl.EnqueueWriteBuffer(queue, j->preWriteBuf, CL_FALSE, j->preWriteOffset, j->preWriteBytes, j->preWriteHost, 0, nullptr, pev(PC_UPLOAD)) != CL_SUCCESS) {
                             allOk = false;
                         }
                     }
                 }
             }
+            auto profT1 = std::chrono::steady_clock::now();
 
             auto wrapHostZeroCopy = [&](void* ptr, size_t sz, cl_mem_flags flags) -> cl_mem {
                 cl_int herr = CL_SUCCESS;
@@ -1268,7 +1481,7 @@ private:
 
                     if (j->kind == JobKind::READ_BUF) {
                         if (!isCpuDevice) {
-                            err = cl.EnqueueReadBuffer(queue, j->xferBuf, CL_FALSE, j->xferOffset, j->xferBytes, j->hostPtr, 0, nullptr, nullptr);
+                            err = cl.EnqueueReadBuffer(queue, j->xferBuf, CL_FALSE, j->xferOffset, j->xferBytes, j->hostPtr, 0, nullptr, pev(PC_READ_BUF));
                         }
                     } else if (j->kind == JobKind::SHIFT) {
                         if (j->arenaHostDst && j->arenaCopyBytes > 0) {
@@ -1297,7 +1510,7 @@ private:
                         cl.SetKernelArg(ks, 9, sizeof(uint32_t), &j->stepOffset);
                         size_t cpuShiftLocal = 256;
                         const size_t* lsz = isCpuDevice ? &cpuShiftLocal : &j->localSize;
-                        err = cl.EnqueueNDRangeKernel(queue, ks, 1, nullptr, &j->globalSize, lsz, 0, nullptr, nullptr);
+                        err = cl.EnqueueNDRangeKernel(queue, ks, 1, nullptr, &j->globalSize, lsz, 0, nullptr, pev(PC_SHIFT));
                     } else if (j->kind == JobKind::FIR) {
                         if (j->arenaHostDst && j->arenaCopyBytes > 0) {
                             if (isCpuDevice) {
@@ -1329,6 +1542,7 @@ private:
                             else if (j->pipe == PipeId::FIR_COMPLEX_REDUCE) k = kernFirComplexReduce;
                             else if (j->pipe == PipeId::FIR_COMPLEX_MANY) k = kernFirComplexMany;
                             else if (j->pipe == PipeId::FIR_FLOAT) k = kernFirFloat;
+                            else if (j->pipe == PipeId::FIR_POLY) k = kernFirPoly;
                         }
 
                         cl.SetKernelArg(k, 0, sizeof(cl_mem), &j->buffers[0]);
@@ -1341,7 +1555,7 @@ private:
                         cl.SetKernelArg(k, 7, sizeof(uint32_t), &j->inMask);
                         cl.SetKernelArg(k, 8, sizeof(uint32_t), &j->outOffset);
                         cl.SetKernelArg(k, 9, sizeof(uint32_t), &j->outMask);
-                        err = cl.EnqueueNDRangeKernel(queue, k, 1, nullptr, &gsz, lsz, 0, nullptr, nullptr);
+                        err = cl.EnqueueNDRangeKernel(queue, k, 1, nullptr, &gsz, lsz, 0, nullptr, pev((int)j->pipe));
                     } else if (j->kind == JobKind::CONVERT) {
                         if (j->arenaHostDst && j->arenaCopyBytes > 0) {
                             if (isCpuDevice) {
@@ -1362,18 +1576,21 @@ private:
                         cl.SetKernelArg(kernConvert, 5, sizeof(uint32_t), &j->packedOffset);
                         cl.SetKernelArg(kernConvert, 6, sizeof(uint32_t), &j->mode);
                         const size_t* lsz = isCpuDevice ? nullptr : &j->localSize;
-                        err = cl.EnqueueNDRangeKernel(queue, kernConvert, 1, nullptr, &j->globalSize, lsz, 0, nullptr, nullptr);
+                        err = cl.EnqueueNDRangeKernel(queue, kernConvert, 1, nullptr, &j->globalSize, lsz, 0, nullptr, pev(PC_CONVERT));
                     }
                     if (err != CL_SUCCESS) allOk = false;
                 }
             }
 
             // 3. Single combined DMA readback into pinned host memory (or single clFinish for VRAM-only / CPU zero-copy batch)
+            auto profT2 = std::chrono::steady_clock::now();
+            auto profT3 = profT2;
             if (allOk) {
                 if (!isCpuDevice && totalArenaBytes > 0) {
-                    if (cl.EnqueueReadBuffer(queue, arenaDevBuf, CL_TRUE, 0, totalArenaBytes, arenaPinPtr, 0, nullptr, nullptr) != CL_SUCCESS) {
+                    if (cl.EnqueueReadBuffer(queue, arenaDevBuf, CL_TRUE, 0, totalArenaBytes, arenaPinPtr, 0, nullptr, pev(PC_READBACK)) != CL_SUCCESS) {
                         allOk = false;
                     } else {
+                        profT3 = std::chrono::steady_clock::now();
                         const auto* srcBase = static_cast<const uint8_t*>(arenaPinPtr);
                         for (DispatchJob* j : batch) {
                             if (j->arenaHostDst && j->arenaCopyBytes > 0) {
@@ -1385,7 +1602,23 @@ private:
                     if (cl.Finish(queue) != CL_SUCCESS) {
                         allOk = false;
                     }
+                    profT3 = std::chrono::steady_clock::now();
                 }
+            }
+
+            if (profile) {
+                if (!allOk) cl.Finish(queue);
+                auto profT4 = std::chrono::steady_clock::now();
+                auto ns = [](std::chrono::steady_clock::duration d) {
+                    return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(d).count();
+                };
+                profPhaseNs[0] += ns(profT1 - profBatchStart);
+                profPhaseNs[1] += ns(profT2 - profT1);
+                profPhaseNs[2] += ns(profT3 - profT2);
+                profPhaseNs[3] += ns(profT4 - profT3);
+                profAccount(profEvents);
+                profWallNs += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - profBatchStart).count();
+                profReport();
             }
 
             for (cl_mem m : tempHostBufs) {
@@ -1781,6 +2014,15 @@ bool runShiftModuleCommon(
     return true;
 }
 
+// CSDR_OPENCL_NO_POLY=1 disables the polyphase FIR kernel (falls back to fir_decimate_reduce_kernel).
+static bool polyDisabled() {
+    static const bool disabled = []() {
+        const char* e = std::getenv("CSDR_OPENCL_NO_POLY");
+        return e && std::strcmp(e, "1") == 0;
+    }();
+    return disabled;
+}
+
 bool runComplexFirCommon(
     const void* execPtr,
     const void* filterPtr,
@@ -1875,13 +2117,23 @@ bool runComplexFirCommon(
     }
 
     bool useManyPipe = (samples >= 128 && (63ULL * (uint64_t)decimation + tapsLength) <= 2048ULL);
+    // Long real-tap decimators (every OpenWebRX channel selector / service decoder) -> polyphase tiled kernel.
+    // Q = ceil(taps/decimation) is ~27 for OpenWebRX's 0.15*out/in transition, at most 54; the kernel takes Q <= 32.
+    const uint64_t polyQ = ((uint64_t)tapsLength + decimation - 1) / decimation;
+    bool usePolyPipe = !useManyPipe && !ctx().isCpuDevice && tapsSt->kind == OclTapKind::REAL_COMPLEX &&
+                       decimation >= 2 && polyQ <= 32 && !polyDisabled();
     if (tapsSt->kind == OclTapKind::REAL_COMPLEX) {
-        job.pipe = useManyPipe ? PipeId::FIR_MANY : PipeId::FIR_REDUCE;
+        job.pipe = useManyPipe ? PipeId::FIR_MANY : (usePolyPipe ? PipeId::FIR_POLY : PipeId::FIR_REDUCE);
     } else {
         job.pipe = useManyPipe ? PipeId::FIR_COMPLEX_MANY : PipeId::FIR_COMPLEX_REDUCE;
     }
-    job.localSize = useManyPipe ? 64 : 256;
-    job.globalSize = useManyPipe ? (((samples + 63) / 64) * 64) : (((samples + 3) / 4) * 256);
+    if (usePolyPipe) {
+        job.localSize = 256;                                  // 32 outputs per work-group
+        job.globalSize = ((samples + 31) / 32) * 256;
+    } else {
+        job.localSize = useManyPipe ? 64 : 256;
+        job.globalSize = useManyPipe ? (((samples + 63) / 64) * 64) : (((samples + 3) / 4) * 256);
+    }
     job.buffers[0] = inClBuf;
     job.buffers[1] = tapsSt->devTaps.buf;
     job.buffers[2] = outClBuf;
